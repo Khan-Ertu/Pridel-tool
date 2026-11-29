@@ -1,7 +1,8 @@
+import { IconPacking } from "./iconPacking";
 import { makeRng } from "./rng";
 
 export type Point = { x: number; y: number };
-export type Stroke = { id: string; points: Point[] };
+export type Stroke = { id: string; space?: "screen"; points: (Point & { width?: number })[] };
 export type Icon = { id: string; name: string; src: string; scale: number; orient: boolean; offset: number };
 export type Flow = { icons: Icon[]; strokes: Stroke[]; size: number; spread: number; density: number };
 
@@ -9,10 +10,14 @@ export function initialFlow(): Flow {
   const samples = [
     ["Круг", '<circle cx="12" cy="12" r="11" fill="#6995c7"/>'],
     ["Квадрат", '<rect x="1" y="1" width="22" height="22" fill="#d4f863"/>'],
+    ["Белый круг", '<circle cx="12" cy="12" r="11" fill="white"/>'],
+    ["Ромб", '<path d="M12 0 24 12 12 24 0 12z" fill="#111"/>'],
+    ["Треугольник", '<path d="M12 1 24 23H0z" fill="#d85d3d"/>'],
+    ["Стрелка в круге", '<circle cx="12" cy="12" r="12" fill="#6995c7"/><path d="M5 10h7V6l7 6-7 6v-4H5z" fill="white"/>'],
     ["Стрелка", '<path d="M1 8h12V2l10 10-10 10v-6H1z"/>'],
   ];
-  return { size: 12, spread: 0, density: 100, strokes: [], icons: samples.map(([name, body], i) => ({
-    name, id: "sample-" + i, scale: 1, orient: i === 2, offset: 0,
+  return { size: 14, spread: .65, density: 100, strokes: [], icons: samples.map(([name, body], i) => ({
+    name, id: "sample-" + i, scale: 1, orient: name.startsWith("Стрелка"), offset: 0,
     src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' + body + '</svg>'),
   })) };
 }
@@ -89,7 +94,7 @@ function detour(a: Point, b: Point, radius: number, obstacles: Obstacle[]): Poin
   return [];
 }
 
-export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[]) {
+export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packing = new IconPacking()) {
   const atoms: { at: Point; icon: Icon; size: number; angle: number }[] = [];
   if (!flow.icons.length || !flow.density) return atoms;
   const rng = makeRng(stroke.id);
@@ -97,23 +102,40 @@ export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[]) {
   const radius = Math.max(2, smallest / Math.sqrt(2) + 1);
   const anchors = stroke.points.filter(p => !blocked(p, radius, obstacles));
   const step = Math.max(2, flow.size * .46 * 100 / flow.density);
-  const place = (p: Point, theta: number) => {
-    const icon = rng.pick(flow.icons);
-    const size = flow.size * icon.scale * (1 + rng.between(-.75, .75) * flow.spread);
-    const jitter = rng.between(-1.5, 1.5) * flow.size;
-    const at = { x: p.x - Math.sin(theta) * jitter, y: p.y + Math.cos(theta) * jitter };
-    if (!blocked(at, size / Math.sqrt(2) + 1, obstacles))
-      atoms.push({ at, icon, size, angle: icon.orient ? theta * 180 / Math.PI + icon.offset : 0 });
+  const phase = rng.between(0, Math.PI * 2);
+  let travelled = 0;
+  const place = (p: Point, theta: number, width: number, along: number) => {
+    const envelope = width * (.78 + .15 * Math.sin(along / 48 + phase) + .07 * Math.sin(along / 19));
+    const attempts = Math.max(1, Math.ceil(envelope / flow.size * 2));
+    for (let k = 0; k < attempts; k++) {
+      const icon = rng.pick(flow.icons);
+      const size = flow.size * icon.scale * (1 + rng.between(-.75, .75) * flow.spread);
+      const lateral = (rng.between(-1, 1) + rng.between(-.35, .35)) * envelope / 2;
+      const axial = rng.between(-.5, .5) * flow.size;
+      const at = { x: p.x - Math.sin(theta) * lateral + Math.cos(theta) * axial,
+        y: p.y + Math.cos(theta) * lateral + Math.sin(theta) * axial };
+      // Keep centres outside the silhouette. An icon's outer edge can overhang a facade.
+      const angle = icon.orient ? theta * 180 / Math.PI + icon.offset : 0;
+      if (!blocked(at, 0, obstacles) && packing.reserve(at, size, angle))
+        atoms.push({ at, icon, size, angle });
+    }
   };
-  if (anchors.length === 1) place(anchors[0], 0);
+  if (anchors.length === 1) place(anchors[0], 0, anchors[0].width ?? 60, 0);
   let carry = 0;
   for (let i = 1; i < anchors.length; i++) {
-    const route = detour(anchors[i - 1], anchors[i], radius, obstacles);
+    const start = anchors[i - 1], end = anchors[i];
+    const route = detour(start, end, radius, obstacles);
+    const length = route.reduce((sum, p, j) => j ? sum + distance(route[j - 1], p) : 0, 0);
+    let passed = 0;
     for (let j = 1; j < route.length; j++) {
       const a = route[j - 1], b = route[j], len = distance(a, b);
       const theta = Math.atan2(b.y - a.y, b.x - a.x);
-      for (; carry < len; carry += step) place({ x: a.x + (b.x - a.x) * carry / len, y: a.y + (b.y - a.y) * carry / len }, theta);
-      carry -= len;
+      for (; carry < len; carry += step) {
+        const t = (passed + carry) / length;
+        const width = (start.width ?? 60) * (1 - t) + (end.width ?? 60) * t;
+        place({ x: a.x + (b.x - a.x) * carry / len, y: a.y + (b.y - a.y) * carry / len }, theta, width, travelled + carry);
+      }
+      passed += len; travelled += len; carry -= len;
     }
   }
   return atoms;
@@ -128,7 +150,7 @@ export function readFlow(value: unknown): Flow {
         typeof i.src === "string" && i.src.startsWith("data:image/svg+xml;charset=utf-8,") &&
         range(i.scale, .2, 4) && typeof i.orient === "boolean" && Number.isFinite(i.offset)) ||
       !f.strokes.every(s => typeof s?.id === "string" && Array.isArray(s.points) &&
-        s.points.every(p => Number.isFinite(p?.x) && Number.isFinite(p?.y))) ||
+        s.points.every(p => Number.isFinite(p?.x) && Number.isFinite(p?.y) && (p.width === undefined || range(p.width, 8, 240)))) ||
       new Set(f.icons.map(i => i.id)).size !== f.icons.length) throw Error("Некорректный поток");
   return f;
 }

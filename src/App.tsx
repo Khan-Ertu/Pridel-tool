@@ -1,3 +1,6 @@
+import { TraceEditor } from "./components/TraceEditor";
+import { emptyTrace, readTrace } from "./lib/iconTrace";
+import { IconPacking } from "./lib/iconPacking";
 import { FlowControls } from "./components/FlowControls";
 import { initialFlow, readFlow, obstacle, scatter, type Point, type Flow } from "./lib/iconFlow";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
@@ -198,6 +201,12 @@ export default function App() {
   const [bgY, setBgY] = useState(0);
 
   const [tool, setTool] = useState<"district" | "brush" | "select" | "area" | "eraser" | "flowBrush" | "flowPoints">("district");
+  const [cleanView, setCleanView] = useState(false);
+  const [traceMode, setTraceMode] = useState(false);
+  const [trace, setTrace] = useState(emptyTrace);
+  const [brushWidth, setBrushWidth] = useState(60);
+  const [editWidth, setEditWidth] = useState(false);
+  const [widthPoint, setWidthPoint] = useState<{ id: string; index: number } | null>(null);
   const [flow, setFlow] = useState(initialFlow);
   const [activeStroke, setActiveStroke] = useState<string | null>(null);
   const brushStroke = useRef<string | null>(null);
@@ -207,7 +216,7 @@ export default function App() {
     setActiveStroke(null);
     brushStroke.current = null;
   }
-  useEffect(() => { finishStroke(); }, [tool]);
+  useEffect(() => { finishStroke(); setWidthPoint(null); setEditWidth(false); }, [tool]);
   const [areaMode, setAreaMode] = useState<"add" | "subtract">("add");
 
   const [history, setHistory] = useState<{districts: District[], tiles: Set<string>; flow: Flow}[]>([]);
@@ -236,6 +245,7 @@ export default function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (traceMode) return;
       if ((e.ctrlKey || e.metaKey) && e.key === 'z') {
         e.preventDefault();
         if (history.length > 0) {
@@ -247,7 +257,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [history]);
+  }, [history, traceMode]);
 
   const floorUnion = useMemo(() => {
     if (floorTiles.size === 0) return null;
@@ -346,21 +356,40 @@ export default function App() {
   const housesRef = useRef<SVGGElement>(null);
   const flowRef = useRef<SVGGElement>(null);
   const obstacles = useMemo(() => houseShapes.flatMap(h => h.silhouette.map(poly => obstacle(poly[0]))), [houseShapes]);
-  const atoms = useMemo(() => flow.strokes.flatMap(stroke => scatter({
-    ...stroke, points: stroke.points.map(p => project(p.x, p.y, 0, angle, tilt)),
-  }, flow, obstacles)), [flow, obstacles, angle, tilt]);
+  const projectedStrokes = useMemo(() => flow.strokes.map(stroke => ({
+    ...stroke, points: stroke.space === "screen" ? stroke.points :
+      stroke.points.map(p => ({ ...project(p.x, p.y, 0, angle, tilt), width: p.width })),
+  })), [flow.strokes, angle, tilt]);
+  const atoms = useMemo(() => {
+    const packing = new IconPacking();
+    return projectedStrokes.flatMap(stroke => scatter(stroke, flow, obstacles, packing));
+  }, [projectedStrokes, flow, obstacles]);
+  const selectedWidthPoint = widthPoint && projectedStrokes.find(s => s.id === widthPoint.id)?.points[widthPoint.index];
+  function changeWidth(width: number) {
+    setBrushWidth(width);
+    if (!editWidth || !widthPoint || !selectedWidthPoint) return;
+    const projected = projectedStrokes.find(s => s.id === widthPoint.id)!;
+    setFlow(prev => ({ ...prev, strokes: prev.strokes.map(stroke => stroke.id !== widthPoint.id ? stroke : {
+      ...stroke, points: stroke.points.map((p, i) => {
+        const q = projected.points[i];
+        const distance = Math.hypot(q.x - selectedWidthPoint.x, q.y - selectedWidthPoint.y);
+        const weight = Math.max(0, 1 - distance / 80);
+        return weight ? { ...p, width: Math.max(8, Math.min(240, (p.width ?? 60) + (width - (selectedWidthPoint.width ?? 60)) * weight)) } : p;
+      }),
+    }) }));
+  }
   function handleExport(mode: "houses" | "flow" | "composition") {
     if (!flowRef.current || !housesRef.current) return;
-    const layers = mode === "composition" ? [flowRef.current, housesRef.current] :
+    const layers = mode === "composition" ? [housesRef.current, flowRef.current] :
       [mode === "houses" ? housesRef.current : flowRef.current];
-    downloadSvg(layers, [flowRef.current, housesRef.current], "pridel-" + mode + ".svg");
+    downloadSvg(layers, [flowRef.current, housesRef.current], "pridel-" + mode + ".svg", mode === "composition" && cleanView ? "#c8eaff" : undefined);
   }
   function addStrokePoint(id: string, point: Point, minimumDistance: number) {
     setFlow(prev => ({ ...prev, strokes: prev.strokes.map(stroke => {
       if (stroke.id !== id) return stroke;
       const last = stroke.points[stroke.points.length - 1];
       if (Math.hypot(point.x - last.x, point.y - last.y) < minimumDistance) return stroke;
-      return { ...stroke, points: [...stroke.points, point] };
+      return { ...stroke, points: [...stroke.points, { ...point, width: brushWidth }] };
     }) }));
   }
 
@@ -416,11 +445,38 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
     if (e.button === 0) {
       const gridPt = getGridCoords(e);
       if (flowTool) {
+        const viewPt = project(gridPt.x, gridPt.y, 0, angle, tilt);
+        if (editWidth) {
+          let best = Infinity;
+          let nearest: { id: string; index: number; insert: boolean; point: Point & {width:number} } | null = null;
+          for (const stroke of projectedStrokes) {
+            for (let i = 0; i < stroke.points.length; i++) {
+              const a = stroke.points[i], b = stroke.points[i + 1] ?? a;
+              const dx = b.x-a.x, dy = b.y-a.y;
+              let t = Math.max(0, Math.min(1, ((viewPt.x-a.x)*dx + (viewPt.y-a.y)*dy) / (dx*dx + dy*dy || 1)));
+              if (t*Math.hypot(dx,dy)<5) t=0;
+              else if ((1-t)*Math.hypot(dx,dy)<5) t=1;
+              const point = { x:a.x+t*dx, y:a.y+t*dy, width:(a.width??60)*(1-t)+(b.width??60)*t };
+              const d = Math.hypot(point.x-viewPt.x,point.y-viewPt.y);
+              if (d < best) { best=d; nearest={id:stroke.id,index:i+(t>0?1:0),insert:t>0&&t<1,point}; }
+            }
+          }
+          if (nearest) {
+            const hit = nearest;
+            if (hit.insert) {
+              const points = [...projectedStrokes.find(s=>s.id===hit.id)!.points];
+              points.splice(hit.index, 0, hit.point);
+              setFlow(prev=>({...prev,strokes:prev.strokes.map(s=>s.id===hit.id?{...s,space:"screen",points}:s)}));
+            }
+            setWidthPoint({id:hit.id,index:hit.index});
+          }
+          return;
+        }
         pushHistory();
-        if (tool === "flowPoints" && activeStroke) addStrokePoint(activeStroke, gridPt, .02);
+        if (tool === "flowPoints" && activeStroke) addStrokePoint(activeStroke, viewPt, 1);
         else {
           const id = crypto.randomUUID();
-          setFlow(prev => ({ ...prev, strokes: [...prev.strokes, { id, points: [gridPt] }] }));
+          setFlow(prev => ({ ...prev, strokes: [...prev.strokes, { id, space: "screen", points: [{ ...viewPt, width: brushWidth }] }] }));
           setActiveStroke(id);
           if (tool === "flowBrush") {
             brushStroke.current = id;
@@ -456,7 +512,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
       } } : d));
       return;
     }
-    if (brushStroke.current) { addStrokePoint(brushStroke.current, gridPt, .18); return; }
+    if (brushStroke.current) { addStrokePoint(brushStroke.current, project(gridPt.x, gridPt.y, 0, angle, tilt), 5); return; }
     if (dragStart && tool === "area") { setDragEnd(gridPt); return; }
     if (isPainting && tool === "eraser") { setDistricts(prev => prev.filter(d => Math.hypot(d.x - gridPt.x, d.y - gridPt.y) > 0.8)); return; }
     if (isPainting && tool === "brush") { addHouseAt(gridPt.x, gridPt.y); return; }
@@ -567,7 +623,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
   };
 
   const saveProject = () => {
-    const data = { flow, angle, tilt, camera, districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
+    const data = { cleanView, trace, traceMode, flow, angle, tilt, camera, districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a"); link.href = url; link.download = "pridel-city.json"; link.click(); URL.revokeObjectURL(url);
@@ -580,9 +636,15 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
       try {
         const data = JSON.parse(event.target?.result as string);
         const restoredFlow = readFlow(data.flow);
+        const restoredTrace = readTrace(data.trace);
+        setCleanView(data.cleanView === true); setTrace(restoredTrace); setTraceMode(data.traceMode === true);
         pushHistory();
         finishStroke();
-        setFlow(restoredFlow);
+        setFlow({ ...restoredFlow, strokes: restoredFlow.strokes.map(stroke => stroke.space === "screen" ? stroke : {
+          ...stroke, space: "screen", points: stroke.points.map(p => ({
+            ...project(p.x, p.y, 0, Number.isFinite(data.angle) ? data.angle : angle, Number.isFinite(data.tilt) ? data.tilt : tilt), width: p.width,
+          })),
+        }) });
         if (Number.isFinite(data.angle)) setAngle(data.angle);
         if (Number.isFinite(data.tilt)) setTilt(Math.min(5, Math.max(.5, data.tilt)));
         if (Number.isFinite(data.camera?.x) && Number.isFinite(data.camera?.y) && data.camera.zoom > 0)
@@ -603,12 +665,15 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
     reader.readAsText(file); e.target.value = "";
   };
 
+  if (traceMode) return <TraceEditor flow={flow} setFlow={setFlow} trace={trace} setTrace={setTrace}
+    back={() => setTraceMode(false)} save={saveProject} load={loadProject} />;
   const selectedDistrict = districts.find((d) => d.id === selectedId);
 
   return (
     <div style={{ display: "flex", height: "100vh", background: "#f4f1ea", fontFamily: "sans-serif", overflow: "hidden" }}>
       <aside style={{ width: 340, padding: 20, borderRight: "1px solid #ddd", background: "#fff", overflowY: "auto", zIndex: 10 }}>
         <h2 style={{ margin: "0 0 16px 0" }}>Придел — v6.5</h2>
+        <button style={{marginBottom:16}} onClick={() => { finishStroke(); setTraceMode(true); }}>Трассировка изображения →</button>
 
         <div style={{ marginBottom: 16, padding: 12, background: "#f0f7ff", borderRadius: 4 }}>
           <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Камера</h4>
@@ -675,6 +740,16 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
           <button onClick={() => setTool("area")} style={{ gridColumn: "span 2", padding: 8, background: tool === "area" ? "#ffcc80" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>⬜ Поле</button>
         </div>
 
+        <label style={{display:"block",marginBottom:12}}><input type="checkbox" checked={cleanView} onChange={e=>setCleanView(e.target.checked)}/> Вид композиции на голубом фоне</label>
+        {flowTool && <section className="flow-controls">
+          <label><input type="checkbox" checked={editWidth} onChange={e=>{
+            finishStroke(); setWidthPoint(null); setEditWidth(e.target.checked);
+          }}/> Править ширину готового потока</label>
+          {editWidth && <p>Щёлкните по участку траектории и измените его ширину.</p>}
+          <label>{editWidth ? "Ширина участка" : "Ширина кисти"} · {Math.round(selectedWidthPoint?.width ?? brushWidth)}
+            <input type="range" min="8" max="240" disabled={editWidth && !selectedWidthPoint}
+              value={selectedWidthPoint?.width ?? brushWidth} onChange={e=>changeWidth(+e.target.value)}/></label>
+        </section>}
         {flowTool && <FlowControls flow={flow} setFlow={setFlow} pointsMode={tool === "flowPoints"}
           active={!!activeStroke} finish={finishStroke} />}
         {tool === "area" && (
@@ -776,6 +851,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
         onWheel={handleWheel}
       >
         <svg
+          className={cleanView ? "composition-view" : undefined}
           ref={svgRef}
           viewBox="-500 -500 1000 1000"
           style={{ width: "100%", height: "100%", userSelect: "none", touchAction: "none" }}
@@ -796,7 +872,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
             </clipPath>
           </defs>
 
-          <rect id="bg-rect" x="-1000" y="-1000" width="2000" height="2000" fill="#f8f8f8" />
+          <rect id="bg-rect" x="-1000" y="-1000" width="2000" height="2000" fill={cleanView ? "#c8eaff" : "#f8f8f8"} />
 
           <g transform={`translate(${camera.x}, ${camera.y}) scale(${camera.zoom})`}>
             
@@ -866,12 +942,6 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
               );
             })()}
 
-            <g ref={flowRef} id="icon-flow" pointerEvents="none">
-              <defs>{flow.icons.map(icon => <image key={icon.id} id={"atom-" + icon.id} href={icon.src}
-                x={-.5} y={-.5} width={1} height={1} preserveAspectRatio="xMidYMid meet" />)}</defs>
-              {atoms.map(({ at, size, angle: rotation, icon }, i) => <use key={i} href={"#atom-" + icon.id}
-                transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} />)}
-            </g>
             <g ref={housesRef} id="houses">
             {houseShapes.map(({ district, key, faces, path }) => {
               const fill = houseColor(district, houseColors);
@@ -902,9 +972,15 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
             })}
             </g>
 
+            <g ref={flowRef} id="icon-flow" pointerEvents="none">
+              <defs>{flow.icons.map(icon => <image key={icon.id} id={"atom-" + icon.id} href={icon.src}
+                x={-.5} y={-.5} width={1} height={1} preserveAspectRatio="xMidYMid meet" />)}</defs>
+              {atoms.map(({ at, size, angle: rotation, icon }, i) => <use key={i} href={"#atom-" + icon.id}
+                transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} />)}
+            </g>
             <g className="ui-no-export">
-              {tool === "flowPoints" && flow.strokes.find(s => s.id === activeStroke)?.points.map((point, i) => {
-                const p = project(point.x, point.y, 0, angle, tilt);
+              {editWidth && selectedWidthPoint && <circle cx={selectedWidthPoint.x} cy={selectedWidthPoint.y} r={5} fill="white" stroke="#38734e" pointerEvents="none"/>}
+              {tool === "flowPoints" && projectedStrokes.find(s => s.id === activeStroke)?.points.map((p, i) => {
                 return <circle key={i} cx={p.x} cy={p.y} r={4} fill="white" stroke="#38734e" pointerEvents="none" />;
               })}
               {!flowTool && districts.map((d) => {

@@ -4,12 +4,13 @@ import type { Flow, Icon } from "../lib/iconFlow";
 interface Props {
   flow: Flow;
   setFlow: Dispatch<SetStateAction<Flow>>;
+  libraryOnly?: boolean;
   pointsMode: boolean;
   active: boolean;
   finish: () => void;
 }
 
-export function FlowControls({ flow, setFlow, pointsMode, active, finish }: Props) {
+export function FlowControls({ flow, setFlow, pointsMode, active, finish, libraryOnly }: Props) {
   const [choice, select] = useState("");
   const [error, setError] = useState("");
   const selected = flow.icons.find(icon => icon.id === choice) ?? flow.icons[0];
@@ -35,8 +36,8 @@ export function FlowControls({ flow, setFlow, pointsMode, active, finish }: Prop
   }
 
   return <section className="flow-controls">
-    <h4>Поток иконок</h4>
-    <p>{pointsMode ? "Ставьте точки по ходу потока. Их можно размещать за границами поля." : "Проведите кистью по сцене, чтобы нарисовать поток."}</p>
+    <h4>{libraryOnly ? "Иконки и размер" : "Поток иконок"}</h4>
+    {!libraryOnly && <p>{pointsMode ? "Ставьте точки по ходу потока. Их можно размещать за границами поля." : "Проведите кистью по сцене, чтобы нарисовать поток."}</p>}
     {pointsMode && <button disabled={!active} onClick={finish}>Завершить траекторию</button>}
     <label>Добавить SVG <input type="file" accept=".svg,image/svg+xml" multiple onChange={e => {
       const files = Array.from(e.target.files ?? []); e.target.value = ""; void upload(files);
@@ -60,8 +61,8 @@ export function FlowControls({ flow, setFlow, pointsMode, active, finish }: Prop
       <label key={s.key}>{s.label} · {flow[s.key]}{s.unit}
         <input type="range" min={s.min} max={s.max} step={s.step} value={flow[s.key]}
           onChange={e => { const value = Number(e.target.value); setFlow(prev => ({ ...prev, [s.key]: value })); }} /></label>)}
-    <button disabled={!flow.strokes.length} onClick={() => {
+    {!libraryOnly && <button disabled={!flow.strokes.length} onClick={() => {
       finish(); setFlow(prev => ({ ...prev, strokes: prev.strokes.slice(0, -1) }));
-    }}>Удалить последнюю траекторию</button>
+    }}>Удалить последнюю траекторию</button>}
   </section>;
 }

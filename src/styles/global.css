@@ -28,3 +28,11 @@ html, body, #root {
 .flow-icons button { background: white; border: 1px solid #bbb; border-radius: 4px; padding: 4px; }
 .flow-icons button[aria-pressed=true] { outline: 2px solid #38734e; }
 .flow-icons img { display: block; width: 24px; height: 24px; }
+
+.trace-editor { display:grid; grid-template-columns:minmax(220px,320px) minmax(0,1fr); height:100vh; }
+.trace-editor > aside { margin:0; overflow:auto; padding:18px; background:white; }
+.trace-editor fieldset label { display:inline-block; margin:4px; }
+.trace-paper { min-height:0; padding:20px; display:grid; grid-template-rows:minmax(0,1fr) auto; place-items:center; gap:8px; }
+.trace-paper svg { width:auto; height:auto; max-width:100%; max-height:100%; background:white; }
+@media(max-width:650px){.trace-editor{grid-template-columns:1fr;grid-template-rows:45% 55%;}}
+.composition-view { background:#c8eaff; } .composition-view .ui-no-export { display:none; }
