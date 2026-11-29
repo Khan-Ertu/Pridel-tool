@@ -3,20 +3,24 @@ import { Delaunay } from "d3-delaunay";
 import * as PCModule from "polygon-clipping";
 import { project, unproject, getDepth } from "./lib/iso";
 import { downloadSvg } from "./lib/svgExport";
-import type { Palette, District } from "./types";
+import type { District } from "./types";
 
 const PC: any = (PCModule as any).default ?? PCModule;
 type PCRing = [number, number][];
 type PCPoly = PCRing[];
 type PCMulti = PCPoly[];
 
-const DEFAULT_PALETTE: Palette = {
-  top: "#27ae60",
-  left: "#f4d03f",
-  right: "#d35400",
-  window: "#2c3e50",
-  outline: "#1a1a1a",
-};
+const DEFAULT_COLORS = ["#666666", "#939393", "#E5E5E5", "#FFFFFF", "#E4CBB9", "#A6BFDC", "#AAB095", "#E69F89", "#EBF9A8"];
+const isColor = (value: unknown): value is string =>
+  typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
+
+function houseColor(district: District, colors: string[]) {
+  if (district.fillColor) return district.fillColor;
+  // The random district ID also seeds its palette choice across redraws and saves.
+  let hash = 2166136261;
+  for (const char of district.id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+  return colors[(hash >>> 0) % colors.length];
+}
 
 const ROOF_HEIGHT = 1.5;
 const INITIAL_SIZE = 20;
@@ -136,41 +140,6 @@ function getVisibleEdges(poly: [number, number][], angle: number, tilt: number):
   return visible;
 }
 
-function getWindowsOnWall(
-  p1: [number, number], p2: [number, number], z1: number, z2: number, angle: number, tilt: number
-) {
-  const dx = p2[0] - p1[0]; const dy = p2[1] - p1[1];
-  const len = Math.hypot(dx, dy);
-  const count = Math.max(1, Math.floor(len / 1.5));
-  const windows = [];
-  const wallP1 = project(p1[0], p1[1], z1, angle, tilt);
-  const wallP2 = project(p2[0], p2[1], z1, angle, tilt);
-  const wallP3 = project(p2[0], p2[1], z2, angle, tilt);
-  const wallP4 = project(p1[0], p1[1], z2, angle, tilt);
-
-  let doorPts = null;
-  if (len > 1.0) {
-    const interp = (u: number, v: number) => {
-      const x = (1-u)*(1-v)*wallP1.x + u*(1-v)*wallP2.x + u*v*wallP3.x + (1-u)*v*wallP4.x;
-      const y = (1-u)*(1-v)*wallP1.y + u*(1-v)*wallP2.y + u*v*wallP3.y + (1-u)*v*wallP4.y;
-      return { x, y };
-    };
-    doorPts = [interp(0.4, 0), interp(0.6, 0), interp(0.6, 0.3), interp(0.4, 0.3)];
-  }
-
-  for (let i = 0; i < count; i++) {
-    const u1 = (i + 0.25) / count;
-    const u2 = (i + 0.75) / count;
-    const interp = (u: number, v: number) => {
-      const x = (1-u)*(1-v)*wallP1.x + u*(1-v)*wallP2.x + u*v*wallP3.x + (1-u)*v*wallP4.x;
-      const y = (1-u)*(1-v)*wallP1.y + u*(1-v)*wallP2.y + u*v*wallP3.y + (1-u)*v*wallP4.y;
-      return { x, y };
-    };
-    windows.push([interp(u1, 0.35), interp(u2, 0.35), interp(u2, 0.8), interp(u1, 0.8)]);
-  }
-  return { windows, door: doorPts };
-}
-
 const HexColorInput = ({ label, value, onChange }: { label: string, value: string, onChange: (val: string) => void }) => {
   const [text, setText] = useState(value);
   useEffect(() => { setText(value); }, [value]);
@@ -211,7 +180,8 @@ export default function App() {
   });
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [palette, setPalette] = useState<Palette>(DEFAULT_PALETTE);
+  const [houseColors, setHouseColors] = useState(DEFAULT_COLORS);
+  const [showOutline, setShowOutline] = useState(true);
   const [roadWidth, setRoadWidth] = useState(1.0);
   const [heightVariation, setHeightVariation] = useState(0.5);
   const [globalHeight, setGlobalHeight] = useState(3);
@@ -332,123 +302,37 @@ export default function App() {
     return result;
   }, [districts, voronoi, roadWidth, floorUnion]);
 
-  const renderObjects = useMemo(() => {
-    const objects: any[] = [];
-    const isTopView = tilt <= 0.55;
+  const houseShapes = useMemo(() => {
+    return buildings.map(({ district, polygon, pieceIdx }) => {
+      const atHeight = (z: number) => polygon.map(([x, y]) => project(x, y, z, angle, tilt));
+      const bottom = atHeight(0);
+      const top = atHeight(district.height);
+      const walls = getVisibleEdges(polygon, angle, tilt).map(i => {
+        const j = (i + 1) % polygon.length;
+        return [bottom[i], bottom[j], top[j], top[i]];
+      });
+      const [cx, cy] = findInsidePoint(polygon);
+      const pitched = district.roofStyle === "pitched" && tilt > 0.55 && isConvex(polygon);
+      const apex = project(cx, cy, district.height + ROOF_HEIGHT, angle, tilt);
+      const roof = pitched ? top.map((point, i) => [point, top[(i + 1) % top.length], apex]) : [top];
 
-    buildings.forEach(({ district, polygon, pieceIdx }) => {
-      const visible = getVisibleEdges(polygon, angle, tilt);
-      const bottomProj = polygon.map(([x, y]) => project(x, y, 0, angle, tilt));
-      const topProj = polygon.map(([x, y]) => project(x, y, district.height, angle, tilt));
+      // Union in screen space so a concave footprint retains its visible recesses.
+      const faces = [...walls, ...roof].map(face =>
+        face.map(({ x, y }): [number, number] => [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000]));
+      const polygons = faces.map(ring => [ring]);
+      const silhouette = PC.union(...polygons) as PCMulti;
+      const path = silhouette.flatMap(poly => poly.map(ring => "M" + ring.join("L") + "Z")).join(" ");
+      return {
+        district, key: district.id + "-" + pieceIdx, path,
+        faces: faces.map((ring, i) => ({ part: i < walls.length ? "wall" : "roof", points: ring.join(" ") })),
+        depth: getDepth(cx, cy, 0, angle),
+      };
+    }).sort((a, b) => a.depth - b.depth);
+  }, [buildings, angle, tilt]);
 
-      // Безопасная точка внутри полигона (центроид может быть снаружи у вогнутых форм)
-      const [apexX, apexY] = findInsidePoint(polygon);
-      const apexProj = project(apexX, apexY, district.height + ROOF_HEIGHT, angle, tilt);
-
-      const scx = topProj.reduce((s, p) => s + p.x, 0) / topProj.length;
-      const isSelected = selectedId === district.id && tool === "select";
-      const p = district.colorOverride || palette;
-      const convex = isConvex(polygon);
-
-      // Стены
-      if (!isTopView) {
-        visible.forEach(idx => {
-          const j = (idx + 1) % polygon.length;
-          const facePts = [bottomProj[idx], bottomProj[j], topProj[j], topProj[idx]];
-          const color = (bottomProj[idx].x + bottomProj[j].x) / 2 > scx ? p.right : p.left;
-          const { windows, door } = getWindowsOnWall(polygon[idx], polygon[j], 0, district.height, angle, tilt);
-
-          const midX = (polygon[idx][0] + polygon[j][0]) / 2;
-          const midY = (polygon[idx][1] + polygon[j][1]) / 2;
-          const depth = getDepth(midX, midY, district.height / 2, angle);
-
-          objects.push({
-            type: 'wall',
-            key: `${district.id}-${pieceIdx}-w-${idx}`,
-            points: facePts.map(pt => `${pt.x},${pt.y}`).join(" "),
-            color, outline: p.outline,
-            windows: windows.map(winPts => winPts.map(pt => `${pt.x},${pt.y}`).join(" ")),
-            door: door ? door.map(pt => `${pt.x},${pt.y}`).join(" ") : null,
-            windowColor: p.window,
-            depth, districtId: district.id
-          });
-        });
-      }
-
-      // Крыша — скатная только для выпуклых форм, в остальных случаях — плоская
-      const usePitched = district.roofStyle === "pitched" && !isTopView && convex;
-
-      if (!usePitched) {
-        // Плоская крыша (вид сверху / вогнутый полигон / ручной выбор)
-        const depth = getDepth(apexX, apexY, district.height, angle);
-        objects.push({
-          type: 'roof',
-          key: `${district.id}-${pieceIdx}-roof`,
-          points: topProj.map(pt => `${pt.x},${pt.y}`).join(" "),
-          color: isSelected ? "#ffe082" : p.top,
-          outline: p.outline,
-          strokeWidth: isSelected ? 3 : 1.5,
-          depth, districtId: district.id
-        });
-      } else {
-        // Скатная крыша — ВСЕ грани пирамиды, каждая со своей глубиной
-        for (let idx = 0; idx < polygon.length; idx++) {
-          const j = (idx + 1) % polygon.length;
-          const roofPts = [topProj[idx], topProj[j], apexProj];
-
-          const d1 = getDepth(polygon[idx][0], polygon[idx][1], district.height, angle);
-          const d2 = getDepth(polygon[j][0], polygon[j][1], district.height, angle);
-          const d3 = getDepth(apexX, apexY, district.height + ROOF_HEIGHT, angle);
-          const depth = (d1 + d2 + d3) / 3;
-
-          objects.push({
-            type: 'roof',
-            key: `${district.id}-${pieceIdx}-r-${idx}`,
-            points: roofPts.map(pt => `${pt.x},${pt.y}`).join(" "),
-            color: isSelected ? "#ffe082" : p.top,
-            outline: p.outline,
-            strokeWidth: isSelected ? 3 : 1.5,
-            depth, districtId: district.id
-          });
-        }
-      }
-    });
-
-    return objects.sort((a, b) => a.depth - b.depth);
-  }, [buildings, angle, tilt, palette, selectedId, tool]);
-
+  const housesRef = useRef<SVGGElement>(null);
   const handleExport = () => {
-    if (!svgRef.current) return;
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    floorTiles.forEach(t => {
-      const [x, y] = t.split(",").map(Number);
-      const p = project(x, y, 0, angle, tilt);
-      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
-      const p2 = project(x+1, y+1, 0, angle, tilt);
-      if (p2.x < minX) minX = p2.x; if (p2.x > maxX) maxX = p2.x;
-      if (p2.y < minY) minY = p2.y; if (p2.y > maxY) maxY = p2.y;
-    });
-    buildings.forEach(b => {
-      b.polygon.forEach(([x, y]) => {
-        const p = project(x, y, b.district.height + ROOF_HEIGHT, angle, tilt);
-        if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
-      });
-    });
-    // Учитываем картинку фона
-    if (showBg && bgImage) {
-      const w = bgWidth;
-      const h = bgWidth / bgAspect;
-      const x0 = bgX - w / 2, y0 = bgY - h / 2;
-      [[x0, y0], [x0 + w, y0], [x0, y0 + h], [x0 + w, y0 + h]].forEach(([x, y]) => {
-        const p = project(x, y, 0, angle, tilt);
-        if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
-      });
-    }
-    if (minX === Infinity) { minX = -100; minY = -100; maxX = 100; maxY = 100; }
-    downloadSvg(svgRef.current, "pridel-city.svg", { minX, minY, maxX, maxY });
+    if (housesRef.current) downloadSvg(housesRef.current);
   };
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -628,7 +512,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
   };
 
   const saveProject = () => {
-    const data = { districts, palette, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
+    const data = { districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a"); link.href = url; link.download = "pridel-city.json"; link.click(); URL.revokeObjectURL(url);
@@ -640,8 +524,14 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
     reader.onload = (event) => {
       try {
         const data = JSON.parse(event.target?.result as string); pushHistory();
-        if (data.districts) setDistricts(data.districts);
-        if (data.palette) setPalette(data.palette);
+        if (Array.isArray(data.districts)) {
+          setDistricts(data.districts.map(({ colorOverride, ...d }: District & { colorOverride?: { top?: string } }) => ({
+            ...d, fillColor: d.fillColor ?? colorOverride?.top,
+          })));
+        }
+        const colors = Array.isArray(data.houseColors) ? data.houseColors.filter(isColor) : [];
+        setHouseColors(colors.length ? colors : isColor(data.palette?.top) ? [data.palette.top] : DEFAULT_COLORS);
+        setShowOutline(data.showOutline !== false);
         if (data.roadWidth) setRoadWidth(data.roadWidth);
         if (data.heightVariation) setHeightVariation(data.heightVariation);
         if (data.tiles) setFloorTiles(new Set(data.tiles));
@@ -742,15 +632,11 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
                <button onClick={() => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, roofStyle: "pitched"} : d))} style={{ flex: 1, padding: 6, background: selectedDistrict.roofStyle === "pitched" ? "#f4d03f" : "#eee", border: "1px solid #ccc", fontSize: 11 }}>Скатная</button>
             </div>
             
-            <div style={{ fontSize: 11, fontWeight: "bold", marginBottom: 4 }}>Цвета дома:</div>
-            <HexColorInput label="Крыша" value={selectedDistrict.colorOverride?.top || palette.top} onChange={(v) => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, colorOverride: { ...(d.colorOverride || palette), top: v }} : d))} />
-            <HexColorInput label="Свет" value={selectedDistrict.colorOverride?.left || palette.left} onChange={(v) => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, colorOverride: { ...(d.colorOverride || palette), left: v }} : d))} />
-            <HexColorInput label="Тень" value={selectedDistrict.colorOverride?.right || palette.right} onChange={(v) => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, colorOverride: { ...(d.colorOverride || palette), right: v }} : d))} />
-            <HexColorInput label="Окна" value={selectedDistrict.colorOverride?.window || palette.window} onChange={(v) => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, colorOverride: { ...(d.colorOverride || palette), window: v }} : d))} />
-
-            <button onClick={() => {
-              setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, colorOverride: undefined} : d));
-            }} style={{ width: "100%", padding: 4, marginTop: 8, background: "#eee", border: "1px solid #ccc", fontSize: 10, cursor: "pointer" }}>Сбросить цвета</button>
+            <HexColorInput label="Цвет дома" value={houseColor(selectedDistrict, houseColors)}
+              onChange={fillColor => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? { ...d, fillColor } : d))} />
+            <button disabled={!selectedDistrict.fillColor} onClick={() =>
+              setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? { ...d, fillColor: undefined } : d))
+            }>Вернуть цвет из палитры</button>
           </div>
         )}
 
@@ -789,11 +675,20 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
         </div>
 
         <div style={{ marginBottom: 16 }}>
-          <h4 style={{ margin: "0 0 8px 0", fontSize: 12, color: "#888" }}>Базовая палитра</h4>
-          <HexColorInput label="Крыша" value={palette.top} onChange={(v) => setPalette({...palette, top: v})} />
-          <HexColorInput label="Свет" value={palette.left} onChange={(v) => setPalette({...palette, left: v})} />
-          <HexColorInput label="Тень" value={palette.right} onChange={(v) => setPalette({...palette, right: v})} />
-          <HexColorInput label="Окна" value={palette.window} onChange={(v) => setPalette({...palette, window: v})} />
+          <h4 style={{ margin: "0 0 8px 0", fontSize: 12, color: "#888" }}>Палитра домов · {houseColors.length}</h4>
+          <div className="house-swatches">
+            {houseColors.map((color, i) => (
+              <div className="house-swatch" key={i}>
+                <input aria-label={`Цвет ${i + 1}`} type="color" value={color}
+                  onChange={event => setHouseColors(previous => previous.map((c, index) => index === i ? event.target.value : c))} />
+                <button aria-label={`Удалить цвет ${i + 1}`} disabled={houseColors.length === 1}
+                  onClick={() => setHouseColors(previous => previous.filter((_, index) => index !== i))}>×</button>
+              </div>
+            ))}
+            <button className="add-swatch" aria-label="Добавить цвет"
+              onClick={() => setHouseColors(previous => [...previous, "#B8F878"])}>+</button>
+          </div>
+          <label><input type="checkbox" checked={showOutline} onChange={e => setShowOutline(e.target.checked)} /> Внешняя обводка</label>
         </div>
 
         <div style={{ display: "grid", gap: 6 }}>
@@ -901,49 +796,28 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
               );
             })()}
 
-            {renderObjects.map(obj => {
-              if (obj.type === 'wall') {
-                return (
-                  <g key={obj.key}>
-                    <polygon
-                      points={obj.points}
-                      fill={obj.color}
-                      stroke={obj.outline}
-                      strokeWidth={1.5}
-                      strokeLinejoin="round"
-                      style={{ pointerEvents: tool === "district" || tool === "brush" ? "none" : "auto", cursor: tool === "eraser" ? "crosshair" : "default" }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (tool === "eraser") handleDeleteDistrict(e, obj.districtId);
-                        if (tool === "select") setSelectedId(obj.districtId);
-                      }}
-                    />
-                    {obj.windows.map((winStr: string, wi: number) => (
-                      <polygon key={wi} points={winStr} fill={obj.windowColor} stroke={obj.outline} strokeWidth={1} style={{ pointerEvents: "none" }} />
-                    ))}
-                    {obj.door && (
-                      <polygon points={obj.door} fill={obj.outline} style={{ pointerEvents: "none" }} />
-                    )}
-                  </g>
-                );
-              }
+            <g ref={housesRef}>
+            {houseShapes.map(({ district, key, faces, path }) => {
+              const fill = houseColor(district, houseColors);
               return (
-                <polygon
-                  key={obj.key}
-                  points={obj.points}
-                  fill={obj.color}
-                  stroke={obj.outline}
-                  strokeWidth={obj.strokeWidth}
-                  strokeLinejoin="round"
-                  style={{ cursor: "pointer", pointerEvents: tool === "district" || tool === "brush" ? "none" : "auto" }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (tool === "eraser") handleDeleteDistrict(e, obj.districtId);
-                    if (tool === "select") setSelectedId(obj.districtId);
-                  }}
-                />
+                <g key={key} data-house={district.id} fill={fill}
+                  style={{ pointerEvents: tool === "district" || tool === "brush" ? "none" : "auto" }}
+                  onClick={event => {
+                    event.stopPropagation();
+                    if (tool === "eraser") handleDeleteDistrict(event, district.id);
+                    if (tool === "select") setSelectedId(district.id);
+                  }}>
+                  {faces.map(({ part, points }, i) => (
+                    <polygon key={i} data-part={part} points={points} fill={fill} stroke="none" shapeRendering="crispEdges" />
+                  ))}
+                  {showOutline && <path data-part="outline" d={path} fill="none" stroke="#1A1A1A"
+                    strokeWidth={1.5} strokeLinejoin="round" pointerEvents="none" />}
+                  {tool === "select" && selectedId === district.id &&
+                    <path className="ui-no-export" d={path} fill="none" stroke="#D59600" strokeWidth={3} pointerEvents="none" />}
+                </g>
               );
             })}
+            </g>
 
             <g className="ui-no-export">
               {districts.map((d) => {

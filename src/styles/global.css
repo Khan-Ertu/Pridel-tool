@@ -7,3 +7,13 @@ html, body, #root {
   background: #e9e6df;
   color: #1a1a1a;
 }
+.house-swatches { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 14px; }
+.house-swatch { position: relative; }
+.house-swatch input, .add-swatch { width: 36px; height: 36px; border-radius: 50%; cursor: pointer; }
+.house-swatch input { appearance: none; overflow: hidden; padding: 0; border: 1px solid #bbb; }
+.house-swatch input::-webkit-color-swatch-wrapper { padding: 0; }
+.house-swatch input::-webkit-color-swatch { border: 0; border-radius: 50%; }
+.house-swatch button { position: absolute; right: -3px; top: -4px; border-radius: 50%; border: 1px solid #aaa; background: white; width: 17px; height: 17px; padding: 0; opacity: 0; cursor: pointer; }
+.house-swatch:hover button, .house-swatch:focus-within button { opacity: 1; }
+.add-swatch { background: white; border: 1px dashed #999; font-size: 21px; }
+@media (hover: none) { .house-swatch button { opacity: 1; } }

@@ -1,39 +1,25 @@
-export function downloadSvg(
-  svgElement: SVGSVGElement | null,
-  filename = "pridel-city.svg",
-  bounds?: { minX: number; minY: number; maxX: number; maxY: number }
-) {
-  if (!svgElement) return;
-  const clone = svgElement.cloneNode(true) as SVGSVGElement;
+export function downloadSvg(houses: SVGGElement) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const { x, y, width, height } = houses.getBBox();
+  const padding = 40;
+  svg.setAttribute("viewBox", [x - padding, y - padding, width + 2 * padding, height + 2 * padding].join(" "));
+  svg.setAttribute("width", String(width + 2 * padding));
+  svg.setAttribute("height", String(height + 2 * padding));
 
-  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-
-  // Обрезка по bounds (плотная композиция без пустых полей)
-  if (bounds && bounds.maxX > bounds.minX) {
-    const padding = 40;
-    const w = (bounds.maxX - bounds.minX) + padding * 2;
-    const h = (bounds.maxY - bounds.minY) + padding * 2;
-    clone.setAttribute("viewBox", `${bounds.minX - padding} ${bounds.minY - padding} ${w} ${h}`);
-    clone.style.background = "transparent";
+  for (const house of Array.from(houses.children)) {
+    const group = house.cloneNode(true) as SVGGElement;
+    group.removeAttribute("style");
+    group.querySelectorAll(".ui-no-export").forEach(element => element.remove());
+    svg.appendChild(group);
   }
 
-  // Удаляем всё служебное: сетку пола, дороги, фон, маркеры
-  clone.querySelectorAll(".ui-no-export").forEach(el => el.remove());
-
-  // Удаляем сам фон-прямоугольник (он вне ui-no-export)
-  const bgRect = clone.querySelector("#bg-rect");
-  if (bgRect) bgRect.remove();
-
-  const serializer = new XMLSerializer();
-  const svgString = serializer.serializeToString(clone);
-  const blob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
+  const blob = new Blob([new XMLSerializer().serializeToString(svg)], { type: "image/svg+xml;charset=utf-8" });
   const url = URL.createObjectURL(blob);
-
   const link = document.createElement("a");
   link.href = url;
-  link.download = filename;
+  link.download = "pridel-city.svg";
   document.body.appendChild(link);
   link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }
