@@ -1,3 +1,6 @@
+import { depthFace, foregroundPath } from "./lib/occlusion";
+import { HexColorInput } from "./components/HexColorInput";
+import { InspectorSection, StudioHeader } from "./components/StudioHeader";
 import { TraceEditor } from "./components/TraceEditor";
 import { emptyTrace, readTrace } from "./lib/iconTrace";
 import { IconPacking } from "./lib/iconPacking";
@@ -144,30 +147,6 @@ function getVisibleEdges(poly: [number, number][], angle: number, tilt: number):
 
   return visible;
 }
-
-const HexColorInput = ({ label, value, onChange }: { label: string, value: string, onChange: (val: string) => void }) => {
-  const [text, setText] = useState(value);
-  useEffect(() => { setText(value); }, [value]);
-
-  const handleTextChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    let v = e.target.value.trim();
-    v = v.replace(/^#+/, "");
-    if (v.length > 0) v = "#" + v;
-    v = v.toUpperCase();
-    setText(v);
-    if (/^#[0-9A-F]{6}$/.test(v)) onChange(v);
-  };
-
-  return (
-    <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4, fontSize: 12 }}>
-      <span>{label}</span>
-      <div style={{ display: "flex", gap: 4 }}>
-        <input type="color" value={value} onChange={(e) => { onChange(e.target.value); setText(e.target.value); }} style={{ width: 24, height: 24, padding: 0, border: "none", cursor: "pointer" }} />
-        <input type="text" value={text} onChange={handleTextChange} placeholder="#000000" style={{ width: 72, fontSize: 11, padding: "2px 4px", fontFamily: "monospace", border: "1px solid #ccc", borderRadius: 2, textTransform: "uppercase" }} />
-      </div>
-    </label>
-  );
-};
 
 export default function App() {
   const [camera, setCamera] = useState({ x: 0, y: 150, zoom: 1 });
@@ -327,7 +306,7 @@ export default function App() {
   const houseShapes = useMemo(() => {
     return buildings.map(({ district, polygon: footprint, pieceIdx }) => {
       const polygon = footprint.map(([x,y]): [number, number] => [x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0)]);
-      const atHeight = (z: number) => polygon.map(([x, y]) => project(x, y, z, angle, tilt));
+      const atHeight = (z: number) => polygon.map(([x, y]) => ({ ...project(x,y,z,angle,tilt), groundY: project(x,y,0,angle,tilt).y }));
       const bottom = atHeight(0);
       const top = atHeight(district.height);
       const walls = getVisibleEdges(polygon, angle, tilt).map(i => {
@@ -336,7 +315,7 @@ export default function App() {
       });
       const [cx, cy] = findInsidePoint(polygon);
       const pitched = district.roofStyle === "pitched" && tilt > 0.55 && isConvex(polygon);
-      const apex = project(cx, cy, district.height + ROOF_HEIGHT, angle, tilt);
+      const apex = { ...project(cx,cy,district.height+ROOF_HEIGHT,angle,tilt), groundY:project(cx,cy,0,angle,tilt).y };
       const roof = pitched ? top.map((point, i) => [point, top[(i + 1) % top.length], apex]) : [top];
 
       // Union in screen space so a concave footprint retains its visible recesses.
@@ -346,7 +325,7 @@ export default function App() {
       const silhouette = PC.union(...polygons) as PCMulti;
       const path = silhouette.flatMap(poly => poly.map(ring => "M" + ring.join("L") + "Z")).join(" ");
       return {
-        district, key: district.id + "-" + pieceIdx, path, silhouette,
+        district, key: district.id + "-" + pieceIdx, path, depthFaces: [...walls,...roof].map(depthFace),
         faces: faces.map((ring, i) => ({ part: i < walls.length ? "wall" : "roof", points: ring.join(" ") })),
         depth: getDepth(cx, cy, 0, angle),
       };
@@ -355,15 +334,41 @@ export default function App() {
 
   const housesRef = useRef<SVGGElement>(null);
   const flowRef = useRef<SVGGElement>(null);
-  const obstacles = useMemo(() => houseShapes.flatMap(h => h.silhouette.map(poly => obstacle(poly[0]))), [houseShapes]);
+  // Route on the plan. A facade may cover a street on screen without occupying it on the ground.
+  const footprints = useMemo(() => buildings.map(({ district, polygon }) => {
+    const ring = polygon.map(([x, y]): [number, number] => {
+      const p = project(x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0), 0, 45, .5);
+      return [p.x, p.y];
+    });
+    return obstacle([...ring, ring[0]]);
+  }), [buildings]);
   const projectedStrokes = useMemo(() => flow.strokes.map(stroke => ({
-    ...stroke, points: stroke.space === "screen" ? stroke.points :
-      stroke.points.map(p => ({ ...project(p.x, p.y, 0, angle, tilt), width: p.width })),
+    ...stroke, points: stroke.points.map(p => ({ ...project(p.x, p.y, 0, angle, tilt), width: p.width })),
   })), [flow.strokes, angle, tilt]);
+  const planAtoms = useMemo(() => {
+    const packing = new IconPacking();
+    return flow.strokes.flatMap(stroke => scatter({
+      ...stroke, points: stroke.points.map(p => ({ ...project(p.x,p.y,0,45,.5), width:p.width })),
+    }, flow, footprints, packing));
+  }, [flow, footprints]);
+  const depthFaces = useMemo(()=>houseShapes.flatMap(h=>h.depthFaces),[houseShapes]);
   const atoms = useMemo(() => {
     const packing = new IconPacking();
-    return projectedStrokes.flatMap(stroke => scatter(stroke, flow, obstacles, packing));
-  }, [projectedStrokes, flow, obstacles]);
+    const inView = (p: Point) => {
+      const grid = unproject(p.x, p.y, 45, .5);
+      return project(grid.x, grid.y, 0, angle, tilt);
+    };
+    return planAtoms.flatMap(atom => {
+      const at = inView(atom.at);
+      let rotation = atom.angle;
+      if (atom.icon.orient) {
+        const theta = (atom.angle - atom.adjustment - atom.icon.offset) * Math.PI / 180;
+        const ahead = inView({ x: atom.at.x + Math.cos(theta), y: atom.at.y + Math.sin(theta) });
+        rotation = Math.atan2(ahead.y - at.y, ahead.x - at.x) * 180 / Math.PI + atom.icon.offset + atom.adjustment;
+      }
+      return packing.reserve(at, atom.size, rotation) ? [{ ...atom, at, angle: rotation, occlusion: foregroundPath(at.x,at.y,atom.size/Math.SQRT2+1,depthFaces) }] : [];
+    });
+  }, [planAtoms, angle, tilt, depthFaces]);
   const selectedWidthPoint = widthPoint && projectedStrokes.find(s => s.id === widthPoint.id)?.points[widthPoint.index];
   function changeWidth(width: number) {
     setBrushWidth(width);
@@ -464,19 +469,19 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
           if (nearest) {
             const hit = nearest;
             if (hit.insert) {
-              const points = [...projectedStrokes.find(s=>s.id===hit.id)!.points];
-              points.splice(hit.index, 0, hit.point);
-              setFlow(prev=>({...prev,strokes:prev.strokes.map(s=>s.id===hit.id?{...s,space:"screen",points}:s)}));
+              const points = [...flow.strokes.find(s=>s.id===hit.id)!.points];
+              points.splice(hit.index, 0, { ...unproject(hit.point.x,hit.point.y,angle,tilt), width:hit.point.width });
+              setFlow(prev=>({...prev,strokes:prev.strokes.map(s=>s.id===hit.id?{...s,points}:s)}));
             }
             setWidthPoint({id:hit.id,index:hit.index});
           }
           return;
         }
         pushHistory();
-        if (tool === "flowPoints" && activeStroke) addStrokePoint(activeStroke, viewPt, 1);
+        if (tool === "flowPoints" && activeStroke) addStrokePoint(activeStroke, gridPt, .03);
         else {
           const id = crypto.randomUUID();
-          setFlow(prev => ({ ...prev, strokes: [...prev.strokes, { id, space: "screen", points: [{ ...viewPt, width: brushWidth }] }] }));
+          setFlow(prev => ({ ...prev, strokes: [...prev.strokes, { id, points: [{ ...gridPt, width: brushWidth }] }] }));
           setActiveStroke(id);
           if (tool === "flowBrush") {
             brushStroke.current = id;
@@ -512,7 +517,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
       } } : d));
       return;
     }
-    if (brushStroke.current) { addStrokePoint(brushStroke.current, project(gridPt.x, gridPt.y, 0, angle, tilt), 5); return; }
+    if (brushStroke.current) { addStrokePoint(brushStroke.current, gridPt, .15); return; }
     if (dragStart && tool === "area") { setDragEnd(gridPt); return; }
     if (isPainting && tool === "eraser") { setDistricts(prev => prev.filter(d => Math.hypot(d.x - gridPt.x, d.y - gridPt.y) > 0.8)); return; }
     if (isPainting && tool === "brush") { addHouseAt(gridPt.x, gridPt.y); return; }
@@ -640,9 +645,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
         setCleanView(data.cleanView === true); setTrace(restoredTrace); setTraceMode(data.traceMode === true);
         pushHistory();
         finishStroke();
-        setFlow({ ...restoredFlow, strokes: restoredFlow.strokes.map(stroke => stroke.space === "screen" ? stroke : {
-          ...stroke, space: "screen", points: stroke.points.map(p => ({
-            ...project(p.x, p.y, 0, Number.isFinite(data.angle) ? data.angle : angle, Number.isFinite(data.tilt) ? data.tilt : tilt), width: p.width,
+        setFlow({ ...restoredFlow, strokes: restoredFlow.strokes.map(stroke => stroke.space !== "screen" ? stroke : {
+          ...stroke, space: undefined, points: stroke.points.map(p => ({
+            ...unproject(p.x, p.y, Number.isFinite(data.angle) ? data.angle : angle, Number.isFinite(data.tilt) ? data.tilt : tilt), width: p.width,
           })),
         }) });
         if (Number.isFinite(data.angle)) setAngle(data.angle);
@@ -670,36 +675,81 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
   const selectedDistrict = districts.find((d) => d.id === selectedId);
 
   return (
-    <div style={{ display: "flex", height: "100vh", background: "#f4f1ea", fontFamily: "sans-serif", overflow: "hidden" }}>
-      <aside style={{ width: 340, padding: 20, borderRight: "1px solid #ddd", background: "#fff", overflowY: "auto", zIndex: 10 }}>
-        <h2 style={{ margin: "0 0 16px 0" }}>Придел — v6.5</h2>
-        <button style={{marginBottom:16}} onClick={() => { finishStroke(); setTraceMode(true); }}>Трассировка изображения →</button>
+    <div className="city-editor">
+      <aside className="studio-panel">
+        <StudioHeader trace={false} switchMode={()=>{ finishStroke(); setTraceMode(true); }}/>
+        <section className="tool-section"><h4>Инструменты</h4><div className="tool-grid">
+          {([["district","Дом"],["brush","Кисть домов"],["select","Выбор"],["eraser","Ластик"],
+            ["flowBrush","Кисть иконок"],["flowPoints","Поток по точкам"],["area","Поле"]] as const).map(([key,label])=>
+              <button key={key} aria-pressed={tool===key} onClick={()=>setTool(key)}>{label}</button>)}
+        </div></section>
+        <label style={{display:"block",marginBottom:12}}><input type="checkbox" checked={cleanView} onChange={e=>setCleanView(e.target.checked)}/> Вид композиции на голубом фоне</label>
+        {flowTool && <section className="flow-controls">
+          <label><input type="checkbox" checked={editWidth} onChange={e=>{
+            finishStroke(); setWidthPoint(null); setEditWidth(e.target.checked);
+          }}/> Править ширину готового потока</label>
+          {editWidth && <p>Щёлкните по участку траектории и измените его ширину.</p>}
+          <label>{editWidth ? "Ширина участка" : "Ширина кисти"} · {Math.round(selectedWidthPoint?.width ?? brushWidth)}
+            <input type="range" min="8" max="240" disabled={editWidth && !selectedWidthPoint}
+              value={selectedWidthPoint?.width ?? brushWidth} onChange={e=>changeWidth(+e.target.value)}/></label>
+        </section>}
+        {flowTool && <FlowControls flow={flow} setFlow={setFlow} pointsMode={tool === "flowPoints"}
+          active={!!activeStroke} finish={finishStroke} />}
+        {tool === "area" && (
+          <div style={{ marginBottom: 16, padding: 12, background: "#fff3e0", borderRadius: 4 }}>
+             <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Размер поля</h4>
+             <div style={{ display: "flex", gap: 8 }}>
+               <button aria-pressed={areaMode==="add"} onClick={() => setAreaMode("add")} style={{ flex: 1, padding: 6, background: areaMode === "add" ? "#ffb74d" : "#fff", border: "1px solid #ccc" }}>Добавить</button>
+               <button aria-pressed={areaMode==="subtract"} onClick={() => setAreaMode("subtract")} style={{ flex: 1, padding: 6, background: areaMode === "subtract" ? "#ffb74d" : "#fff", border: "1px solid #ccc" }}>Вычесть</button>
+             </div>
+          </div>
+        )}
 
-        <div style={{ marginBottom: 16, padding: 12, background: "#f0f7ff", borderRadius: 4 }}>
-          <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Камера</h4>
+        {selectedDistrict && tool === "select" && (
+          <div style={{ marginBottom: 16, padding: 12, background: "#fff9c4", borderRadius: 4 }}>
+            <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Выбранное здание</h4>
+            <label style={{ display: "block", fontSize: 12, marginBottom: 8 }}>
+              <div>Высота: {selectedDistrict.height.toFixed(1)}</div>
+              <input type="range" min="0.5" max="15" step="0.1" value={selectedDistrict.height} onChange={(e) => setDistricts((prev) => prev.map((d) => d.id === selectedDistrict.id ? { ...d, height: Number(e.target.value) } : d))} style={{ width: "100%" }} />
+            </label>
+            <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+               <button aria-pressed={selectedDistrict.roofStyle==="flat"} onClick={() => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, roofStyle: "flat"} : d))} style={{ flex: 1, padding: 6, background: selectedDistrict.roofStyle === "flat" ? "#f4d03f" : "#eee", border: "1px solid #ccc", fontSize: 11 }}>Плоская</button>
+               <button aria-pressed={selectedDistrict.roofStyle==="pitched"} onClick={() => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, roofStyle: "pitched"} : d))} style={{ flex: 1, padding: 6, background: selectedDistrict.roofStyle === "pitched" ? "#f4d03f" : "#eee", border: "1px solid #ccc", fontSize: 11 }}>Скатная</button>
+            </div>
+
+            <HexColorInput label="Цвет дома" value={houseColor(selectedDistrict, houseColors)}
+              onChange={fillColor => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? { ...d, fillColor } : d))} />
+            <button disabled={!selectedDistrict.fillColor} onClick={() =>
+              setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? { ...d, fillColor: undefined } : d))
+            }>Вернуть цвет из палитры</button>
+          </div>
+        )}
+
+        <InspectorSection title="Камера" expanded>
+
           <label style={{ display: "block", marginBottom: 8, fontSize: 12 }}>
             <div>Наклон: {tilt.toFixed(2)}</div>
             <input type="range" min="0.5" max="5.0" step="0.1" value={tilt} onChange={(e) => setTilt(Number(e.target.value))} style={{ width: "100%" }} />
           </label>
           <button onClick={() => { setTilt(0.5); setAngle(45); }} style={{ width: "100%", padding: 6, background: "#2196f3", color: "#fff", border: "none", cursor: "pointer", fontSize: 12 }}>
-            👁️ Вид строго сверху (90°)
+            Вид строго сверху (90°)
           </button>
           <p style={{ margin: "4px 0 0 0", fontSize: 10, color: "#666" }}>Зажми ПКМ и веди мышью, чтобы вращать камеру.</p>
-        </div>
+        </InspectorSection>
 
         {/* НОВОЕ: Блок "Фон / Подложка" */}
-        <div style={{ marginBottom: 16, padding: 12, background: "#f3e5f5", borderRadius: 4 }}>
-          <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Фон / Подложка</h4>
+        <InspectorSection title="Подложка">
+
           <input type="file" accept="image/*" ref={bgInputRef} onChange={handleBgUpload} style={{ display: "none" }} />
           
           <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
             <button onClick={() => bgInputRef.current?.click()} style={{ flex: 1, padding: 6, background: "#e1bee7", border: "1px solid #ce93d8", cursor: "pointer", fontSize: 11 }}>
-              🖼️ {bgImage ? "Заменить" : "Загрузить"}
+              {bgImage ? "Заменить" : "Загрузить"}
             </button>
             {bgImage && (
               <>
                 <button onClick={() => setShowBg(!showBg)} style={{ flex: 1, padding: 6, background: showBg ? "#ce93d8" : "#eee", border: "1px solid #ccc", cursor: "pointer", fontSize: 11 }}>
-                  {showBg ? "👁️ Скрыть" : "👁️ Показать"}
+                  {showBg ? "Скрыть" : "Показать"}
                 </button>
                 <button onClick={() => setBgImage(null)} style={{ padding: "6px 8px", background: "#ffcdd2", border: "1px solid #ef9a9a", cursor: "pointer", fontSize: 11, fontWeight: "bold" }} title="Удалить">
                   ×
@@ -728,62 +778,10 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
               </label>
             </>
           )}
-        </div>
+        </InspectorSection>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 16 }}>
-          <button onClick={() => setTool("district")} style={{ padding: 8, background: tool === "district" ? "#90caf9" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>📍 Дома</button>
-          <button onClick={() => setTool("brush")} style={{ padding: 8, background: tool === "brush" ? "#90caf9" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>🖌️ Кисть</button>
-          <button onClick={() => setTool("select")} style={{ padding: 8, background: tool === "select" ? "#f4d03f" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>🏠 Выбор</button>
-          <button onClick={() => setTool("eraser")} style={{ padding: 8, background: tool === "eraser" ? "#ef9a9a" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>🗑️ Ластик</button>
-          <button aria-pressed={tool === "flowBrush"} onClick={() => setTool("flowBrush")}>Кисть иконок</button>
-          <button aria-pressed={tool === "flowPoints"} onClick={() => setTool("flowPoints")}>Поток по точкам</button>
-          <button onClick={() => setTool("area")} style={{ gridColumn: "span 2", padding: 8, background: tool === "area" ? "#ffcc80" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>⬜ Поле</button>
-        </div>
+        <InspectorSection title="Высота и крыши">
 
-        <label style={{display:"block",marginBottom:12}}><input type="checkbox" checked={cleanView} onChange={e=>setCleanView(e.target.checked)}/> Вид композиции на голубом фоне</label>
-        {flowTool && <section className="flow-controls">
-          <label><input type="checkbox" checked={editWidth} onChange={e=>{
-            finishStroke(); setWidthPoint(null); setEditWidth(e.target.checked);
-          }}/> Править ширину готового потока</label>
-          {editWidth && <p>Щёлкните по участку траектории и измените его ширину.</p>}
-          <label>{editWidth ? "Ширина участка" : "Ширина кисти"} · {Math.round(selectedWidthPoint?.width ?? brushWidth)}
-            <input type="range" min="8" max="240" disabled={editWidth && !selectedWidthPoint}
-              value={selectedWidthPoint?.width ?? brushWidth} onChange={e=>changeWidth(+e.target.value)}/></label>
-        </section>}
-        {flowTool && <FlowControls flow={flow} setFlow={setFlow} pointsMode={tool === "flowPoints"}
-          active={!!activeStroke} finish={finishStroke} />}
-        {tool === "area" && (
-          <div style={{ marginBottom: 16, padding: 12, background: "#fff3e0", borderRadius: 4 }}>
-             <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Размер поля</h4>
-             <div style={{ display: "flex", gap: 8 }}>
-               <button onClick={() => setAreaMode("add")} style={{ flex: 1, padding: 6, background: areaMode === "add" ? "#ffb74d" : "#fff", border: "1px solid #ccc" }}>➕ Добавить</button>
-               <button onClick={() => setAreaMode("subtract")} style={{ flex: 1, padding: 6, background: areaMode === "subtract" ? "#ffb74d" : "#fff", border: "1px solid #ccc" }}>➖ Вычесть</button>
-             </div>
-          </div>
-        )}
-
-        {selectedDistrict && tool === "select" && (
-          <div style={{ marginBottom: 16, padding: 12, background: "#fff9c4", borderRadius: 4 }}>
-            <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Выбранное здание</h4>
-            <label style={{ display: "block", fontSize: 12, marginBottom: 8 }}>
-              <div>Высота: {selectedDistrict.height.toFixed(1)}</div>
-              <input type="range" min="0.5" max="15" step="0.1" value={selectedDistrict.height} onChange={(e) => setDistricts((prev) => prev.map((d) => d.id === selectedDistrict.id ? { ...d, height: Number(e.target.value) } : d))} style={{ width: "100%" }} />
-            </label>
-            <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
-               <button onClick={() => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, roofStyle: "flat"} : d))} style={{ flex: 1, padding: 6, background: selectedDistrict.roofStyle === "flat" ? "#f4d03f" : "#eee", border: "1px solid #ccc", fontSize: 11 }}>Плоская</button>
-               <button onClick={() => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, roofStyle: "pitched"} : d))} style={{ flex: 1, padding: 6, background: selectedDistrict.roofStyle === "pitched" ? "#f4d03f" : "#eee", border: "1px solid #ccc", fontSize: 11 }}>Скатная</button>
-            </div>
-            
-            <HexColorInput label="Цвет дома" value={houseColor(selectedDistrict, houseColors)}
-              onChange={fillColor => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? { ...d, fillColor } : d))} />
-            <button disabled={!selectedDistrict.fillColor} onClick={() =>
-              setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? { ...d, fillColor: undefined } : d))
-            }>Вернуть цвет из палитры</button>
-          </div>
-        )}
-
-        <div style={{ marginBottom: 16, padding: 12, background: "#fce4ec", borderRadius: 4 }}>
-          <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Глобально</h4>
           <label style={{ display: "block", marginBottom: 8, fontSize: 12 }}>
             <div>Высота всех: {globalHeight.toFixed(1)}</div>
             <div style={{ display: "flex", gap: 4 }}>
@@ -795,34 +793,33 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
             <button onClick={() => applyGlobalRoof("flat")} style={{ flex: 1, padding: 6, background: "#eee", border: "1px solid #ccc", fontSize: 11 }}>Все плоские</button>
             <button onClick={() => applyGlobalRoof("pitched")} style={{ flex: 1, padding: 6, background: "#eee", border: "1px solid #ccc", fontSize: 11 }}>Все скатные</button>
           </div>
-        </div>
+        </InspectorSection>
 
-        <div style={{ marginBottom: 16, padding: 12, background: "#f0f7ff", borderRadius: 4 }}>
-          <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Генерация</h4>
+        <InspectorSection title="Генерация" expanded>
+
           <label style={{ display: "block", marginBottom: 8, fontSize: 12 }}>
             <div>Разброс высот: {heightVariation.toFixed(2)}</div>
             <input type="range" min="0.1" max="1" step="0.05" value={heightVariation} onChange={(e) => setHeightVariation(Number(e.target.value))} style={{ width: "100%" }} />
           </label>
           <button onClick={generateRandomCity} style={{ width: "100%", padding: 8, background: "#27ae60", color: "#fff", border: "none", cursor: "pointer", fontWeight: "bold" }}>
-            🎲 Случайный город
+            Случайный город
           </button>
-        </div>
+        </InspectorSection>
 
-        <div style={{ marginBottom: 16 }}>
-          <h4 style={{ margin: "0 0 8px 0", fontSize: 12, color: "#888" }}>Параметры</h4>
+        <InspectorSection title="Улицы">
+
           <label style={{ display: "block", marginBottom: 8, fontSize: 12 }}>
             <div>Ширина улиц: {roadWidth.toFixed(1)}</div>
             <input type="range" min="0.2" max="3" step="0.1" value={roadWidth} onChange={(e) => setRoadWidth(Number(e.target.value))} style={{ width: "100%" }} />
           </label>
-        </div>
+        </InspectorSection>
 
         <div style={{ marginBottom: 16 }}>
           <h4 style={{ margin: "0 0 8px 0", fontSize: 12, color: "#888" }}>Палитра домов · {houseColors.length}</h4>
           <div className="house-swatches">
             {houseColors.map((color, i) => (
               <div className="house-swatch" key={i}>
-                <input aria-label={`Цвет ${i + 1}`} type="color" value={color}
-                  onChange={event => setHouseColors(previous => previous.map((c, index) => index === i ? event.target.value : c))} />
+                <HexColorInput label={`Цвет ${i+1}`} value={color} onChange={v=>setHouseColors(previous=>previous.map((c,index)=>index===i?v:c))}/>
                 <button aria-label={`Удалить цвет ${i + 1}`} disabled={houseColors.length === 1}
                   onClick={() => setHouseColors(previous => previous.filter((_, index) => index !== i))}>×</button>
               </div>
@@ -833,17 +830,17 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
           <label><input type="checkbox" checked={showOutline} onChange={e => setShowOutline(e.target.checked)} /> Внешняя обводка</label>
         </div>
 
-        <div style={{ display: "grid", gap: 6 }}>
-          <button onClick={() => imgInputRef.current?.click()} style={{ padding: 8, background: "#e1bee7", border: "1px solid #ce93d8", cursor: "pointer" }}>🖼️ Импорт из фото (силуэт)</button>
+        <InspectorSection title="Файлы и экспорт" expanded><div className="file-actions">
+          <button onClick={() => imgInputRef.current?.click()} style={{ padding: 8, background: "#e1bee7", border: "1px solid #ce93d8", cursor: "pointer" }}>Импорт из фото (силуэт)</button>
           <input type="file" accept="image/*" ref={imgInputRef} onChange={handleImageUpload} style={{ display: "none" }} />
-          <button onClick={saveProject} style={{ padding: 8, background: "#e8f5e9", border: "1px solid #a5d6a7", cursor: "pointer" }}>💾 Сохранить (JSON)</button>
-          <button onClick={() => fileInputRef.current?.click()} style={{ padding: 8, background: "#fff3e0", border: "1px solid #ffcc80", cursor: "pointer" }}>📂 Загрузить (JSON)</button>
+          <button onClick={saveProject} style={{ padding: 8, background: "#e8f5e9", border: "1px solid #a5d6a7", cursor: "pointer" }}>Сохранить (JSON)</button>
+          <button onClick={() => fileInputRef.current?.click()} style={{ padding: 8, background: "#fff3e0", border: "1px solid #ffcc80", cursor: "pointer" }}>Загрузить (JSON)</button>
           <input type="file" accept=".json" ref={fileInputRef} onChange={loadProject} style={{ display: "none" }} />
-          <button onClick={() => { pushHistory(); setDistricts([]); }} style={{ padding: 8, background: "#ffebee", border: "1px solid #ef9a9a", cursor: "pointer" }}>🗑️ Очистить дома</button>
+          <button onClick={() => { pushHistory(); setDistricts([]); }} style={{ padding: 8, background: "#ffebee", border: "1px solid #ef9a9a", cursor: "pointer" }}>Очистить дома</button>
           <button onClick={() => handleExport("composition")}>Скачать SVG · Вся композиция</button>
           <button onClick={() => handleExport("houses")}>Скачать SVG · Дома</button>
           <button onClick={() => handleExport("flow")}>Скачать SVG · Поток иконок</button>
-        </div>
+        </div></InspectorSection>
       </aside>
 
       <main 
@@ -975,8 +972,14 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
             <g ref={flowRef} id="icon-flow" pointerEvents="none">
               <defs>{flow.icons.map(icon => <image key={icon.id} id={"atom-" + icon.id} href={icon.src}
                 x={-.5} y={-.5} width={1} height={1} preserveAspectRatio="xMidYMid meet" />)}</defs>
-              {atoms.map(({ at, size, angle: rotation, icon }, i) => <use key={i} href={"#atom-" + icon.id}
-                transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} />)}
+              {atoms.map(({ at, size, angle: rotation, icon, occlusion }, i) => <g key={i}>
+                {!!occlusion.length && <mask id={"street-cover-"+i} maskUnits="userSpaceOnUse"
+                  x={at.x-size} y={at.y-size} width={2*size} height={2*size}>
+                  <rect x={at.x-size} y={at.y-size} width={2*size} height={2*size} fill="white"/>
+                  {occlusion.map((path,j)=><path key={j} d={path} fill="black" stroke="black" strokeWidth={showOutline?1:0}/>)}
+                </mask>}
+                <g mask={occlusion.length ? "url(#street-cover-"+i+")" : undefined}><use href={"#atom-" + icon.id}
+                transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} /></g></g>)}
             </g>
             <g className="ui-no-export">
               {editWidth && selectedWidthPoint && <circle cx={selectedWidthPoint.x} cy={selectedWidthPoint.y} r={5} fill="white" stroke="#38734e" pointerEvents="none"/>}

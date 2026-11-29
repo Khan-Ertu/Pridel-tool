@@ -4,7 +4,8 @@ import { makeRng } from "./rng";
 export type Point = { x: number; y: number };
 export type Stroke = { id: string; space?: "screen"; points: (Point & { width?: number })[] };
 export type Icon = { id: string; name: string; src: string; scale: number; orient: boolean; offset: number };
-export type Flow = { icons: Icon[]; strokes: Stroke[]; size: number; spread: number; density: number };
+const motionDefaults = { rotation: 0, angleSpread: 30, randomAngle: false, randomSize: true, wave: .45, wavelength: 120 };
+export type Flow = typeof motionDefaults & { icons: Icon[]; strokes: Stroke[]; size: number; spread: number; density: number };
 
 export function initialFlow(): Flow {
   const samples = [
@@ -16,7 +17,7 @@ export function initialFlow(): Flow {
     ["Стрелка в круге", '<circle cx="12" cy="12" r="12" fill="#6995c7"/><path d="M5 10h7V6l7 6-7 6v-4H5z" fill="white"/>'],
     ["Стрелка", '<path d="M1 8h12V2l10 10-10 10v-6H1z"/>'],
   ];
-  return { size: 14, spread: .65, density: 100, strokes: [], icons: samples.map(([name, body], i) => ({
+  return { ...motionDefaults, size: 14, spread: .65, density: 100, strokes: [], icons: samples.map(([name, body], i) => ({
     name, id: "sample-" + i, scale: 1, orient: name.startsWith("Стрелка"), offset: 0,
     src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">' + body + '</svg>'),
   })) };
@@ -94,30 +95,63 @@ function detour(a: Point, b: Point, radius: number, obstacles: Obstacle[]): Poin
   return [];
 }
 
+// Interpolate through the guides with continuous tangents; short brush segments need no subdivision.
+function streamGuides(points: Stroke["points"], strength: number) {
+  if (points.length < 3 || strength === 0) return points;
+  const result = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i-1], b = points[i];
+    const before = points[Math.max(0,i-2)], after = points[Math.min(points.length-1,i+1)];
+    const length = distance(a,b);
+    const steps = Math.max(1,Math.min(24,Math.ceil(length/16)));
+    const tangent = (from: Point, to: Point) => Math.min(.5,length/(distance(from,to)||1));
+    const ta = tangent(before,b), tb = tangent(a,after);
+    for (let j = 1; j < steps; j++) {
+      const t = j/steps, u = 1-t;
+      const axis = (key: "x"|"y") => {
+        const straight = u*a[key]+t*b[key];
+        const curve = u*u*(1+2*t)*a[key]+t*t*(3-2*t)*b[key]+
+          t*u*u*ta*(b[key]-before[key])-t*t*u*tb*(after[key]-a[key]);
+        return straight + strength*(curve-straight);
+      };
+      result.push({x:axis("x"), y:axis("y"), width:u*(a.width??60)+t*(b.width??60)});
+    }
+    result.push(b);
+  }
+  return result;
+}
+
 export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packing = new IconPacking()) {
-  const atoms: { at: Point; icon: Icon; size: number; angle: number }[] = [];
+  const atoms: { at: Point; icon: Icon; size: number; angle: number; adjustment: number }[] = [];
   if (!flow.icons.length || !flow.density) return atoms;
   const rng = makeRng(stroke.id);
-  const smallest = Math.min(...flow.icons.map(icon => icon.scale)) * flow.size * (1 - .75 * flow.spread);
-  const radius = Math.max(2, smallest / Math.sqrt(2) + 1);
-  const anchors = stroke.points.filter(p => !blocked(p, radius, obstacles));
+  const angles = makeRng(stroke.id + "-angles");
+  const spread = flow.randomSize ? flow.spread : 0;
+  const smallest = Math.min(...flow.icons.map(icon => icon.scale)) * flow.size * (1 - .75 * spread);
+  const radius = Math.max(.25, Math.min(2, smallest / 4));
+  const anchors = streamGuides(stroke.points,flow.wave).filter(p => !blocked(p, radius, obstacles));
   const step = Math.max(2, flow.size * .46 * 100 / flow.density);
   const phase = rng.between(0, Math.PI * 2);
   let travelled = 0;
   const place = (p: Point, theta: number, width: number, along: number) => {
-    const envelope = width * (.78 + .15 * Math.sin(along / 48 + phase) + .07 * Math.sin(along / 19));
-    const attempts = Math.max(1, Math.ceil(envelope / flow.size * 2));
+    const phaseAt = phase + along * 2 * Math.PI / flow.wavelength;
+    const pulse = .5 + .5 * Math.sin(phaseAt);
+    const envelope = width * (1 - flow.wave * .55 * (1 - pulse));
+    const core = flow.wave * envelope * .24 * Math.sin(phaseAt * .5);
+    const attempts = Math.max(1, Math.ceil(envelope / flow.size * (2 + flow.wave * (5*pulse - 1.7))));
     for (let k = 0; k < attempts; k++) {
       const icon = rng.pick(flow.icons);
-      const size = flow.size * icon.scale * (1 + rng.between(-.75, .75) * flow.spread);
-      const lateral = (rng.between(-1, 1) + rng.between(-.35, .35)) * envelope / 2;
+      const size = flow.size * icon.scale * (1 + rng.between(-.75, .75) * spread);
+      const band = rng.next() < .7 ? 1 - .72 * flow.wave : 1;
+      const lateral = core + (rng.between(-1, 1) + rng.between(-.35, .35)) * envelope * band / 2;
       const axial = rng.between(-.5, .5) * flow.size;
       const at = { x: p.x - Math.sin(theta) * lateral + Math.cos(theta) * axial,
         y: p.y + Math.cos(theta) * lateral + Math.sin(theta) * axial };
       // Keep centres outside the silhouette. An icon's outer edge can overhang a facade.
-      const angle = icon.orient ? theta * 180 / Math.PI + icon.offset : 0;
+      const adjustment = flow.rotation + (flow.randomAngle ? angles.between(-flow.angleSpread, flow.angleSpread) : 0);
+      const angle = adjustment + (icon.orient ? theta * 180 / Math.PI + icon.offset : 0);
       if (!blocked(at, 0, obstacles) && packing.reserve(at, size, angle))
-        atoms.push({ at, icon, size, angle });
+        atoms.push({ at, icon, size, angle, adjustment });
     }
   };
   if (anchors.length === 1) place(anchors[0], 0, anchors[0].width ?? 60, 0);
@@ -152,5 +186,8 @@ export function readFlow(value: unknown): Flow {
       !f.strokes.every(s => typeof s?.id === "string" && Array.isArray(s.points) &&
         s.points.every(p => Number.isFinite(p?.x) && Number.isFinite(p?.y) && (p.width === undefined || range(p.width, 8, 240)))) ||
       new Set(f.icons.map(i => i.id)).size !== f.icons.length) throw Error("Некорректный поток");
-  return f;
+  const restored = { ...motionDefaults, ...f };
+  if (!range(restored.rotation,-180,180) || !range(restored.angleSpread,0,180) || !range(restored.wave,0,1) ||
+      !range(restored.wavelength,24,400) || typeof restored.randomSize !== "boolean" || typeof restored.randomAngle !== "boolean") throw Error("Некорректные параметры потока");
+  return restored;
 }

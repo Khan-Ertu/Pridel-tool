@@ -5,17 +5,24 @@ interface Props {
   flow: Flow;
   setFlow: Dispatch<SetStateAction<Flow>>;
   libraryOnly?: boolean;
+  typeEditor?: (icon: Icon) => React.ReactNode;
   pointsMode: boolean;
   active: boolean;
   finish: () => void;
 }
 
-export function FlowControls({ flow, setFlow, pointsMode, active, finish, libraryOnly }: Props) {
+export function FlowControls({ flow, setFlow, pointsMode, active, finish, libraryOnly, typeEditor }: Props) {
   const [choice, select] = useState("");
   const [error, setError] = useState("");
-  const selected = flow.icons.find(icon => icon.id === choice) ?? flow.icons[0];
+  const selected = flow.icons.find(icon => icon.id === choice);
   const updateType = (patch: Partial<Icon>) => setFlow(prev => ({ ...prev,
-    icons: prev.icons.map(icon => icon.id === selected.id ? { ...icon, ...patch } : icon) }));
+    icons: prev.icons.map(icon => icon.id === selected?.id ? { ...icon, ...patch } : icon) }));
+
+  function range(key: "size"|"spread"|"density"|"rotation"|"angleSpread"|"wave"|"wavelength", label: string, min:number, max:number, step:number, display:string, disabled=false) {
+    return <label className="flow-range">{label}<output>{display}</output>
+      <input type="range" min={min} max={max} step={step} value={flow[key]} disabled={disabled}
+        onChange={e=>{const value=Number(e.target.value);setFlow(prev=>({...prev,[key]:value}));}}/></label>;
+  }
 
   async function upload(files: File[]) {
     const icons: Icon[] = [], failed: string[] = [];
@@ -43,24 +50,32 @@ export function FlowControls({ flow, setFlow, pointsMode, active, finish, librar
       const files = Array.from(e.target.files ?? []); e.target.value = ""; void upload(files);
     }} /></label>
     {error && <p role="alert">{error}</p>}
-    <div className="flow-icons">{flow.icons.map(icon => <button key={icon.id} title={icon.name}
+    <div className="flow-icons"><button aria-pressed={!selected} onClick={()=>select("")}>Все иконки</button>{flow.icons.map(icon => <button key={icon.id} title={icon.name}
       aria-label={icon.name} aria-pressed={icon === selected} onClick={() => select(icon.id)}>
       <img src={icon.src} alt="" /></button>)}</div>
+    {!selected && <fieldset><legend>Вся композиция</legend>
+      {range("density","Плотность композиции",0,200,1,flow.density+"%")}
+      {range("size","Размер элементов",4,64,.14,(flow.size/14).toFixed(2)+"×")}
+      <label><input type="checkbox" checked={flow.randomSize} onChange={()=>setFlow(p=>({...p,randomSize:!p.randomSize}))}/> Разброс размера</label>
+      {range("spread","Амплитуда размера",0,1,.01,"±"+Math.round(flow.spread*75)+"%",!flow.randomSize)}
+      {range("rotation","Угол поворота",-180,180,1,flow.rotation+"°")}
+      <label><input type="checkbox" checked={flow.randomAngle} onChange={()=>setFlow(p=>({...p,randomAngle:!p.randomAngle}))}/> Разброс угла</label>
+      {range("angleSpread","Амплитуда угла",0,180,1,"±"+flow.angleSpread+"°",!flow.randomAngle)}
+      {!libraryOnly && <>
+        {range("wave","Выраженность волны",0,1,.01,Math.round(flow.wave*100)+"%")}
+        {range("wavelength","Длина волны",24,400,1,flow.wavelength+"")}
+      </>}
+    </fieldset>}
     {selected && <fieldset><legend>{selected.name}</legend>
+      {typeEditor?.(selected)}
       <label>Размер этого типа · {selected.scale.toFixed(1)}×
         <input type="range" min=".2" max="4" step=".1" value={selected.scale} onChange={e => updateType({ scale: +e.target.value })} /></label>
-      <label><input type="checkbox" checked={selected.orient} onChange={e => updateType({ orient: e.target.checked })} /> По ходу потока</label>
-      {selected.orient && <label>Поворот иконки
+      {!libraryOnly && <label><input type="checkbox" checked={selected.orient} onChange={e => updateType({ orient: e.target.checked })} /> По ходу потока</label>}
+      {!libraryOnly && selected.orient && <label>Поворот иконки
         <select value={selected.offset} onChange={e => updateType({ offset: +e.target.value })}>
           {[0, 90, 180, -90].map(a => <option key={a} value={a}>{a}°</option>)}</select></label>}
       <button onClick={() => setFlow(prev => ({ ...prev, icons: prev.icons.filter(i => i.id !== selected.id) }))}>Удалить тип</button>
     </fieldset>}
-    {([{ key: "density", label: "Плотность", min: 0, max: 200, step: 5, unit: "%" },
-       { key: "size", label: "Размер", min: 4, max: 64, step: 1, unit: "" },
-       { key: "spread", label: "Разброс размера", min: 0, max: 1, step: .05, unit: "" }] as const).map(s =>
-      <label key={s.key}>{s.label} · {flow[s.key]}{s.unit}
-        <input type="range" min={s.min} max={s.max} step={s.step} value={flow[s.key]}
-          onChange={e => { const value = Number(e.target.value); setFlow(prev => ({ ...prev, [s.key]: value })); }} /></label>)}
     {!libraryOnly && <button disabled={!flow.strokes.length} onClick={() => {
       finish(); setFlow(prev => ({ ...prev, strokes: prev.strokes.slice(0, -1) }));
     }}>Удалить последнюю траекторию</button>}
