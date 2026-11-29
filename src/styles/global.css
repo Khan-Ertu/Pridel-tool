@@ -17,3 +17,14 @@ html, body, #root {
 .house-swatch:hover button, .house-swatch:focus-within button { opacity: 1; }
 .add-swatch { background: white; border: 1px dashed #999; font-size: 21px; }
 @media (hover: none) { .house-swatch button { opacity: 1; } }
+
+.flow-controls { padding: 12px; margin: 0 0 16px; background: #f0f5ed; border-radius: 4px; font-size: 12px; }
+.flow-controls h4, .flow-controls p { margin: 0 0 8px; }
+.flow-controls label { display: block; margin: 10px 0; }
+.flow-controls input[type=range], .flow-controls input[type=file] { display: block; width: 100%; }
+.flow-controls fieldset { min-width: 0; border: 1px solid #b1bcae; margin: 8px 0; }
+.flow-controls legend { max-width: 100%; overflow-wrap: anywhere; }
+.flow-icons { display: flex; flex-wrap: wrap; gap: 4px; }
+.flow-icons button { background: white; border: 1px solid #bbb; border-radius: 4px; padding: 4px; }
+.flow-icons button[aria-pressed=true] { outline: 2px solid #38734e; }
+.flow-icons img { display: block; width: 24px; height: 24px; }

@@ -1,3 +1,5 @@
+import { FlowControls } from "./components/FlowControls";
+import { initialFlow, readFlow, obstacle, scatter, type Point, type Flow } from "./lib/iconFlow";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
 import { Delaunay } from "d3-delaunay";
 import * as PCModule from "polygon-clipping";
@@ -195,10 +197,20 @@ export default function App() {
   const [bgX, setBgX] = useState(0);
   const [bgY, setBgY] = useState(0);
 
-  const [tool, setTool] = useState<"district" | "brush" | "select" | "area" | "eraser">("district");
+  const [tool, setTool] = useState<"district" | "brush" | "select" | "area" | "eraser" | "flowBrush" | "flowPoints">("district");
+  const [flow, setFlow] = useState(initialFlow);
+  const [activeStroke, setActiveStroke] = useState<string | null>(null);
+  const brushStroke = useRef<string | null>(null);
+  const moveHouse = useRef<{ id: string; start: Point; origin: Point } | null>(null);
+  const flowTool = tool === "flowBrush" || tool === "flowPoints";
+  function finishStroke() {
+    setActiveStroke(null);
+    brushStroke.current = null;
+  }
+  useEffect(() => { finishStroke(); }, [tool]);
   const [areaMode, setAreaMode] = useState<"add" | "subtract">("add");
 
-  const [history, setHistory] = useState<{districts: District[], tiles: Set<string>}[]>([]);
+  const [history, setHistory] = useState<{districts: District[], tiles: Set<string>; flow: Flow}[]>([]);
 
   const svgRef = useRef<SVGSVGElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -218,9 +230,9 @@ export default function App() {
   const pushHistory = useCallback(() => {
     setHistory(prev => [...prev.slice(-9), { 
       districts: JSON.parse(JSON.stringify(districts)),
-      tiles: new Set(floorTiles)
+      tiles: new Set(floorTiles), flow
     }]);
-  }, [districts, floorTiles]);
+  }, [districts, floorTiles, flow]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -228,7 +240,7 @@ export default function App() {
         e.preventDefault();
         if (history.length > 0) {
           const prev = history[history.length - 1];
-          setDistricts(prev.districts); setFloorTiles(prev.tiles);
+          setDistricts(prev.districts); setFloorTiles(prev.tiles); setFlow(prev.flow); finishStroke();
           setHistory(prevHistory => prevHistory.slice(0, -1));
         }
       }
@@ -303,7 +315,8 @@ export default function App() {
   }, [districts, voronoi, roadWidth, floorUnion]);
 
   const houseShapes = useMemo(() => {
-    return buildings.map(({ district, polygon, pieceIdx }) => {
+    return buildings.map(({ district, polygon: footprint, pieceIdx }) => {
+      const polygon = footprint.map(([x,y]): [number, number] => [x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0)]);
       const atHeight = (z: number) => polygon.map(([x, y]) => project(x, y, z, angle, tilt));
       const bottom = atHeight(0);
       const top = atHeight(district.height);
@@ -323,7 +336,7 @@ export default function App() {
       const silhouette = PC.union(...polygons) as PCMulti;
       const path = silhouette.flatMap(poly => poly.map(ring => "M" + ring.join("L") + "Z")).join(" ");
       return {
-        district, key: district.id + "-" + pieceIdx, path,
+        district, key: district.id + "-" + pieceIdx, path, silhouette,
         faces: faces.map((ring, i) => ({ part: i < walls.length ? "wall" : "roof", points: ring.join(" ") })),
         depth: getDepth(cx, cy, 0, angle),
       };
@@ -331,9 +344,25 @@ export default function App() {
   }, [buildings, angle, tilt]);
 
   const housesRef = useRef<SVGGElement>(null);
-  const handleExport = () => {
-    if (housesRef.current) downloadSvg(housesRef.current);
-  };
+  const flowRef = useRef<SVGGElement>(null);
+  const obstacles = useMemo(() => houseShapes.flatMap(h => h.silhouette.map(poly => obstacle(poly[0]))), [houseShapes]);
+  const atoms = useMemo(() => flow.strokes.flatMap(stroke => scatter({
+    ...stroke, points: stroke.points.map(p => project(p.x, p.y, 0, angle, tilt)),
+  }, flow, obstacles)), [flow, obstacles, angle, tilt]);
+  function handleExport(mode: "houses" | "flow" | "composition") {
+    if (!flowRef.current || !housesRef.current) return;
+    const layers = mode === "composition" ? [flowRef.current, housesRef.current] :
+      [mode === "houses" ? housesRef.current : flowRef.current];
+    downloadSvg(layers, [flowRef.current, housesRef.current], "pridel-" + mode + ".svg");
+  }
+  function addStrokePoint(id: string, point: Point, minimumDistance: number) {
+    setFlow(prev => ({ ...prev, strokes: prev.strokes.map(stroke => {
+      if (stroke.id !== id) return stroke;
+      const last = stroke.points[stroke.points.length - 1];
+      if (Math.hypot(point.x - last.x, point.y - last.y) < minimumDistance) return stroke;
+      return { ...stroke, points: [...stroke.points, point] };
+    }) }));
+  }
 
   const handleWheel = (e: React.WheelEvent) => {
     e.preventDefault();
@@ -386,6 +415,20 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
     }
     if (e.button === 0) {
       const gridPt = getGridCoords(e);
+      if (flowTool) {
+        pushHistory();
+        if (tool === "flowPoints" && activeStroke) addStrokePoint(activeStroke, gridPt, .02);
+        else {
+          const id = crypto.randomUUID();
+          setFlow(prev => ({ ...prev, strokes: [...prev.strokes, { id, points: [gridPt] }] }));
+          setActiveStroke(id);
+          if (tool === "flowBrush") {
+            brushStroke.current = id;
+            svgRef.current?.setPointerCapture(e.pointerId);
+          }
+        }
+        return;
+      }
       if (tool === "area") { setDragStart(gridPt); setDragEnd(gridPt); return; }
       if (tool === "district" && !id) { pushHistory(); addHouseAt(gridPt.x, gridPt.y); return; }
       if (tool === "brush" && !id) { pushHistory(); setIsPainting(true); addHouseAt(gridPt.x, gridPt.y); return; }
@@ -406,6 +449,14 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
       return;
     }
     const gridPt = getGridCoords(e);
+    if (moveHouse.current) {
+      const { id, start, origin } = moveHouse.current;
+      setDistricts(prev => prev.map(d => d.id === id ? { ...d, offset: {
+        x: origin.x + gridPt.x - start.x, y: origin.y + gridPt.y - start.y,
+      } } : d));
+      return;
+    }
+    if (brushStroke.current) { addStrokePoint(brushStroke.current, gridPt, .18); return; }
     if (dragStart && tool === "area") { setDragEnd(gridPt); return; }
     if (isPainting && tool === "eraser") { setDistricts(prev => prev.filter(d => Math.hypot(d.x - gridPt.x, d.y - gridPt.y) > 0.8)); return; }
     if (isPainting && tool === "brush") { addHouseAt(gridPt.x, gridPt.y); return; }
@@ -414,6 +465,10 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
   };
 
   const handlePointerUp = (e: React.PointerEvent) => {
+    if (e.button === 0) {
+      moveHouse.current = null;
+      if (brushStroke.current) finishStroke();
+    }
     if (e.button === 1 || e.button === 0) {
       setIsPanning(false); setDraggingDistrictId(null); setDragStart(null); setDragEnd(null); setIsPainting(false);
     }
@@ -512,7 +567,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
   };
 
   const saveProject = () => {
-    const data = { districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
+    const data = { flow, angle, tilt, camera, districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a"); link.href = url; link.download = "pridel-city.json"; link.click(); URL.revokeObjectURL(url);
@@ -523,7 +578,15 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
     const reader = new FileReader();
     reader.onload = (event) => {
       try {
-        const data = JSON.parse(event.target?.result as string); pushHistory();
+        const data = JSON.parse(event.target?.result as string);
+        const restoredFlow = readFlow(data.flow);
+        pushHistory();
+        finishStroke();
+        setFlow(restoredFlow);
+        if (Number.isFinite(data.angle)) setAngle(data.angle);
+        if (Number.isFinite(data.tilt)) setTilt(Math.min(5, Math.max(.5, data.tilt)));
+        if (Number.isFinite(data.camera?.x) && Number.isFinite(data.camera?.y) && data.camera.zoom > 0)
+          setCamera(data.camera);
         if (Array.isArray(data.districts)) {
           setDistricts(data.districts.map(({ colorOverride, ...d }: District & { colorOverride?: { top?: string } }) => ({
             ...d, fillColor: d.fillColor ?? colorOverride?.top,
@@ -607,9 +670,13 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
           <button onClick={() => setTool("brush")} style={{ padding: 8, background: tool === "brush" ? "#90caf9" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>🖌️ Кисть</button>
           <button onClick={() => setTool("select")} style={{ padding: 8, background: tool === "select" ? "#f4d03f" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>🏠 Выбор</button>
           <button onClick={() => setTool("eraser")} style={{ padding: 8, background: tool === "eraser" ? "#ef9a9a" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>🗑️ Ластик</button>
+          <button aria-pressed={tool === "flowBrush"} onClick={() => setTool("flowBrush")}>Кисть иконок</button>
+          <button aria-pressed={tool === "flowPoints"} onClick={() => setTool("flowPoints")}>Поток по точкам</button>
           <button onClick={() => setTool("area")} style={{ gridColumn: "span 2", padding: 8, background: tool === "area" ? "#ffcc80" : "#eee", border: "1px solid #ccc", cursor: "pointer" }}>⬜ Поле</button>
         </div>
 
+        {flowTool && <FlowControls flow={flow} setFlow={setFlow} pointsMode={tool === "flowPoints"}
+          active={!!activeStroke} finish={finishStroke} />}
         {tool === "area" && (
           <div style={{ marginBottom: 16, padding: 12, background: "#fff3e0", borderRadius: 4 }}>
              <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Размер поля</h4>
@@ -698,7 +765,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
           <button onClick={() => fileInputRef.current?.click()} style={{ padding: 8, background: "#fff3e0", border: "1px solid #ffcc80", cursor: "pointer" }}>📂 Загрузить (JSON)</button>
           <input type="file" accept=".json" ref={fileInputRef} onChange={loadProject} style={{ display: "none" }} />
           <button onClick={() => { pushHistory(); setDistricts([]); }} style={{ padding: 8, background: "#ffebee", border: "1px solid #ef9a9a", cursor: "pointer" }}>🗑️ Очистить дома</button>
-          <button onClick={handleExport} style={{ padding: 8, background: "#e3f2fd", border: "1px solid #90caf9", cursor: "pointer" }}>⬇️ Скачать SVG (обрезка)</button>
+          <button onClick={() => handleExport("composition")}>Скачать SVG · Вся композиция</button>
+          <button onClick={() => handleExport("houses")}>Скачать SVG · Дома</button>
+          <button onClick={() => handleExport("flow")}>Скачать SVG · Поток иконок</button>
         </div>
       </aside>
 
@@ -709,11 +778,12 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
         <svg
           ref={svgRef}
           viewBox="-500 -500 1000 1000"
-          style={{ width: "100%", height: "100%", userSelect: "none" }}
+          style={{ width: "100%", height: "100%", userSelect: "none", touchAction: "none" }}
           onPointerDown={(e) => handlePointerDown(e)}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          onPointerLeave={handlePointerUp}
+          onPointerLeave={e => { if (!e.currentTarget.hasPointerCapture(e.pointerId)) handlePointerUp(e); }}
+          onPointerCancel={() => { moveHouse.current = null; brushStroke.current = null; setIsPainting(false); }}
           onContextMenu={(e) => e.preventDefault()}
         >
           <defs>
@@ -796,12 +866,25 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
               );
             })()}
 
-            <g ref={housesRef}>
+            <g ref={flowRef} id="icon-flow" pointerEvents="none">
+              <defs>{flow.icons.map(icon => <image key={icon.id} id={"atom-" + icon.id} href={icon.src}
+                x={-.5} y={-.5} width={1} height={1} preserveAspectRatio="xMidYMid meet" />)}</defs>
+              {atoms.map(({ at, size, angle: rotation, icon }, i) => <use key={i} href={"#atom-" + icon.id}
+                transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} />)}
+            </g>
+            <g ref={housesRef} id="houses">
             {houseShapes.map(({ district, key, faces, path }) => {
               const fill = houseColor(district, houseColors);
               return (
                 <g key={key} data-house={district.id} fill={fill}
                   style={{ pointerEvents: tool === "district" || tool === "brush" ? "none" : "auto" }}
+                  onPointerDown={event => {
+                    if (tool !== "select" || event.button !== 0) return;
+                    event.stopPropagation();
+                    pushHistory(); setSelectedId(district.id);
+                    moveHouse.current = { id: district.id, start: getGridCoords(event), origin: district.offset ?? { x: 0, y: 0 } };
+                    svgRef.current?.setPointerCapture(event.pointerId);
+                  }}
                   onClick={event => {
                     event.stopPropagation();
                     if (tool === "eraser") handleDeleteDistrict(event, district.id);
@@ -820,7 +903,11 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
             </g>
 
             <g className="ui-no-export">
-              {districts.map((d) => {
+              {tool === "flowPoints" && flow.strokes.find(s => s.id === activeStroke)?.points.map((point, i) => {
+                const p = project(point.x, point.y, 0, angle, tilt);
+                return <circle key={i} cx={p.x} cy={p.y} r={4} fill="white" stroke="#38734e" pointerEvents="none" />;
+              })}
+              {!flowTool && districts.map((d) => {
                 const proj = project(d.x, d.y, 0, angle, tilt);
                 return (
                   <g

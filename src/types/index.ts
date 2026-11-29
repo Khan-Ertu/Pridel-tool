@@ -5,4 +5,5 @@ export interface District {
   height: number;
   roofStyle: "flat" | "pitched";
   fillColor?: string;
+  offset?: { x: number; y: number };
 }
