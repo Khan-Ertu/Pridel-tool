@@ -9,7 +9,7 @@ export type MappingMode = "decal" | "wrap" | "anamorphic";
 export interface Artwork { name: string; src: string; aspect: number }
 export interface Surface {
   key: string; house: string; part: "wall" | "roof"; visible: boolean;
-  vertices: Vertex[]; screen: Matrix; chart: Matrix; perimeter: number;
+  vertices: Vertex[]; uv: Point[]; screen: Matrix; chart: Matrix; perimeter: number;
 }
 interface Binding { face: string; chart: Matrix; region?: string }
 export interface Graphic {
@@ -42,6 +42,8 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
     return {
       key: house + "/wall/" + i, house, part: "wall", visible: visibleEdges.includes(i),
       vertices: [bottom[i], bottom[j], top[j], top[i]], screen: basis(top[j], top[i], bottom[j]),
+      uv: [{ x: lengths[i] - distance, y: height * 32 }, { x: -distance, y: height * 32 },
+        { x: -distance, y: 0 }, { x: lengths[i] - distance, y: 0 }],
       chart: [lengths[i], 0, 0, height * 32, -distance, 0], perimeter
     };
   });
@@ -53,7 +55,7 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
     for (let i = 3; i < polygon.length; i++)
       if (Math.abs(area(basis(uv(a), uv(b), uv(polygon[i])))) > Math.abs(area(basis(uv(a), uv(b), uv(polygon[k]))))) k = i;
     walls.push({
-      key: house + "/roof", house, part: "roof", visible: true, vertices: top,
+      key: house + "/roof", house, part: "roof", visible: true, vertices: top, uv: polygon.map(uv),
       screen: basis(top[0], top[1], top[k]), chart: basis(uv(a), uv(b), uv(polygon[k])), perimeter: 0
     });
   } else {
@@ -64,13 +66,63 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
       const along = ((peak[0] - x) * (u - x) + (peak[1] - y) * (v - y)) / len;
       const across = ((peak[1] - y) * (u - x) - (peak[0] - x) * (v - y)) / len;
       const screen = basis(top[i], top[j], apex);
+      const peakUV = { x: along * 32, y: Math.hypot(across, rise) * 32 };
       walls.push({
         key: house + "/slope/" + i, house, part: "roof", visible: area(screen) > 1e-6,
-        vertices: [top[i], top[j], apex], screen, chart: [len * 32, 0, along * 32, Math.hypot(across, rise) * 32, 0, 0], perimeter: 0
+        vertices: [top[i], top[j], apex], uv: [{ x: 0, y: 0 }, { x: len * 32, y: 0 }, peakUV],
+        screen, chart: [len * 32, 0, peakUV.x, peakUV.y, 0, 0], perimeter: 0
       });
     });
   }
   return walls;
+}
+
+// Map an edge in the neighbour's texture plane onto the same physical edge
+// in the unfolded decal. Matching both endpoints preserves the motif across the fold.
+function joinEdge(a: Point, b: Point, targetA: Point, targetB: Point) {
+  const x = b.x - a.x, y = b.y - a.y, lengthSquared = x*x + y*y;
+  const dx = targetB.x - targetA.x, dy = targetB.y - targetA.y;
+  const c = (dx*x + dy*y) / lengthSquared, s = (dy*x - dx*y) / lengthSquared;
+  return new DOMMatrix([c, s, -s, c, targetA.x - c*a.x + s*a.y, targetA.y - s*a.x - c*a.y]);
+}
+
+// Only the placement face is serialized for decals. Rebuild its connected net
+// from the current mesh so saved decals and newly placed decals behave alike.
+export function resolveDecal(graphic: Graphic, scene: Surface[]): Graphic {
+  if (graphic.mode !== "decal") return graphic;
+  const anchor = scene.find(face => face.key === graphic.anchor);
+  const saved = graphic.bindings.find(b => b.face === graphic.anchor);
+  if (!anchor || !saved) return graphic;
+  const house = scene.filter(face => face.house === anchor.house);
+  const anchorToSaved = matrix(saved.chart).multiply(matrix(anchor.chart).inverse());
+  const transforms = new Map<Surface, DOMMatrix>([[anchor, new DOMMatrix()]]);
+  const queue = [anchor];
+  for (const parent of queue) {
+    const transform = transforms.get(parent)!;
+    for (const child of house) {
+      if (transforms.has(child)) continue;
+      // Keep the facade strip continuous. Attach the roof at the placement wall.
+      // For roof placements, unfold the roof first and hang each wall from its eave.
+      if (parent.part === "wall" && child.part === "roof" && parent !== anchor) continue;
+      if (anchor.part === "wall" && parent.part === "roof" && child.part === "wall") continue;
+      if (anchor.part === "roof" && parent.part === "wall") continue;
+      for (let i = 0; i < parent.vertices.length; i++) {
+        const next = (i + 1) % parent.vertices.length;
+        const j = child.vertices.indexOf(parent.vertices[next]);
+        if (j < 0) continue;
+        const end = (j + 1) % child.vertices.length;
+        if (child.vertices[end] !== parent.vertices[i]) continue;
+        const a = child.uv[j], b = child.uv[end];
+        if (a.x === b.x && a.y === b.y) continue;
+        transforms.set(child, joinEdge(a, b, coordinates(transform, parent.uv[next]), coordinates(transform, parent.uv[i])));
+        queue.push(child);
+        break;
+      }
+    }
+  }
+  const bindings = Array.from(transforms, ([face, transform]) => face === anchor ? saved :
+    { face: face.key, chart: coefficients(anchorToSaved.multiply(transform).multiply(matrix(face.chart))) });
+  return { ...graphic, bindings };
 }
 
 function visibleBindings(scene: Surface[]): Binding[] {

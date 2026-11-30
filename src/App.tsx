@@ -1,4 +1,4 @@
-import { surfaceMesh, placeGraphic, readGraphics, importArtwork, type Artwork, type Graphic, type MappingMode, type Surface } from "./lib/surfaceGraphics";
+import { surfaceMesh, placeGraphic, readGraphics, importArtwork, resolveDecal, type Artwork, type Graphic, type MappingMode, type Surface } from "./lib/surfaceGraphics";
 import { ArtworkDefs, SurfacePrint, GraphicGizmo, GraphicPanel, type StartGrip, type Grip } from "./components/SurfaceGraphics";
 import { depthFace, foregroundPath } from "./lib/occlusion";
 import { HexColorInput } from "./components/HexColorInput";
@@ -333,6 +333,7 @@ export default function App() {
 
   const housesRef = useRef<SVGGElement>(null);
   const sceneSurfaces = useMemo(()=>houseShapes.flatMap(h=>h.surfaces),[houseShapes]);
+  const surfaceGraphics = useMemo(()=>graphics.map(g=>resolveDecal(g,sceneSurfaces)),[graphics,sceneSurfaces]);
   const anchorFace = selectedGraphic && sceneSurfaces.find(f=>f.visible && f.key===selectedGraphic.anchor);
   function chooseArt(art:Artwork|null) {
     setGraphicError(""); setPendingArt(art);
@@ -1051,7 +1052,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                   }}>
                   {visible.map(face=><g key={face.key} data-surface={face.key}>
                     <polygon data-part={face.part} points={face.vertices.map(p=>p.x+","+p.y).join(" ")} fill={fill} stroke="none" shapeRendering="crispEdges" />
-                    <SurfacePrint face={face} graphics={graphics} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/>
+                    <SurfacePrint face={face} graphics={surfaceGraphics} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/>
                   </g>)}
                   {showOutline && <path data-part="outline" d={path} fill="none" stroke="#1A1A1A"
                     strokeWidth={1.5} strokeLinejoin="round" pointerEvents="none" />}
