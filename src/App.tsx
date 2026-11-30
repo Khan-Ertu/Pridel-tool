@@ -306,7 +306,7 @@ export default function App() {
   const houseShapes = useMemo(() => {
     return buildings.map(({ district, polygon: footprint, pieceIdx }) => {
       const polygon = footprint.map(([x,y]): [number, number] => [x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0)]);
-      const atHeight = (z: number) => polygon.map(([x, y]) => ({ ...project(x,y,z,angle,tilt), groundY: project(x,y,0,angle,tilt).y }));
+      const atHeight = (z: number) => polygon.map(([x, y]) => project(x,y,z,angle,tilt));
       const bottom = atHeight(0);
       const top = atHeight(district.height);
       const walls = getVisibleEdges(polygon, angle, tilt).map(i => {
@@ -315,7 +315,7 @@ export default function App() {
       });
       const [cx, cy] = findInsidePoint(polygon);
       const pitched = district.roofStyle === "pitched" && tilt > 0.55 && isConvex(polygon);
-      const apex = { ...project(cx,cy,district.height+ROOF_HEIGHT,angle,tilt), groundY:project(cx,cy,0,angle,tilt).y };
+      const apex = project(cx,cy,district.height+ROOF_HEIGHT,angle,tilt);
       const roof = pitched ? top.map((point, i) => [point, top[(i + 1) % top.length], apex]) : [top];
 
       // Union in screen space so a concave footprint retains its visible recesses.
@@ -335,16 +335,19 @@ export default function App() {
   const housesRef = useRef<SVGGElement>(null);
   const flowRef = useRef<SVGGElement>(null);
   // Route on the plan. A facade may cover a street on screen without occupying it on the ground.
-  const footprints = useMemo(() => buildings.map(({ district, polygon }) => {
+  const lowestAltitude = Math.max(0, flow.altitude - flow.lift - flow.thickness);
+  const footprints = useMemo(() => buildings.filter(({district,polygon}) =>
+    district.height + (district.roofStyle === "pitched" && isConvex(polygon) ? ROOF_HEIGHT : 0) >= lowestAltitude
+  ).map(({ district, polygon }) => {
     const ring = polygon.map(([x, y]): [number, number] => {
       const p = project(x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0), 0, 45, .5);
       return [p.x, p.y];
     });
     return obstacle([...ring, ring[0]]);
-  }), [buildings]);
+  }), [buildings, lowestAltitude]);
   const projectedStrokes = useMemo(() => flow.strokes.map(stroke => ({
-    ...stroke, points: stroke.points.map(p => ({ ...project(p.x, p.y, 0, angle, tilt), width: p.width })),
-  })), [flow.strokes, angle, tilt]);
+    ...stroke, points: stroke.points.map(p => ({ ...project(p.x, p.y, flow.altitude, angle, tilt), width: p.width })),
+  })), [flow.strokes, angle, tilt, flow.altitude]);
   const planAtoms = useMemo(() => {
     const packing = new IconPacking();
     return flow.strokes.flatMap(stroke => scatter({
@@ -354,19 +357,19 @@ export default function App() {
   const depthFaces = useMemo(()=>houseShapes.flatMap(h=>h.depthFaces),[houseShapes]);
   const atoms = useMemo(() => {
     const packing = new IconPacking();
-    const inView = (p: Point) => {
+    const inView = (p: Point, z: number) => {
       const grid = unproject(p.x, p.y, 45, .5);
-      return project(grid.x, grid.y, 0, angle, tilt);
+      return project(grid.x, grid.y, z, angle, tilt);
     };
     return planAtoms.flatMap(atom => {
-      const at = inView(atom.at);
+      const at = inView(atom.at, atom.z);
       let rotation = atom.angle;
       if (atom.icon.orient) {
         const theta = (atom.angle - atom.adjustment - atom.icon.offset) * Math.PI / 180;
-        const ahead = inView({ x: atom.at.x + Math.cos(theta), y: atom.at.y + Math.sin(theta) });
+        const ahead = inView({ x: atom.at.x + Math.cos(theta), y: atom.at.y + Math.sin(theta) }, atom.z + atom.slope);
         rotation = Math.atan2(ahead.y - at.y, ahead.x - at.x) * 180 / Math.PI + atom.icon.offset + atom.adjustment;
       }
-      return packing.reserve(at, atom.size, rotation) ? [{ ...atom, at, angle: rotation, occlusion: foregroundPath(at.x,at.y,atom.size/Math.SQRT2+1,depthFaces) }] : [];
+      return packing.reserve(at, atom.size, rotation) ? [{ ...atom, at, angle: rotation, occlusion: foregroundPath(at.x,at.y,atom.size/Math.SQRT2+1,depthFaces,at.depth) }] : [];
     });
   }, [planAtoms, angle, tilt, depthFaces]);
   const selectedWidthPoint = widthPoint && projectedStrokes.find(s => s.id === widthPoint.id)?.points[widthPoint.index];
@@ -404,7 +407,7 @@ export default function App() {
     setCamera((prev) => ({ ...prev, zoom: Math.max(0.2, Math.min(newZoom, 4)) }));
   };
 
-const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
+const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
   const svg = svgRef.current;
   if (!svg) return { x: 0, y: 0 };
 
@@ -425,7 +428,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
   const worldY = (svgPt.y - camera.y) / camera.zoom;
 
   // И переводим из изометрии в координаты сетки
-  return unproject(worldX, worldY, angle, tilt);
+  return unproject(worldX, worldY, angle, tilt, z);
 };
 
   const addHouseAt = (x: number, y: number) => {
@@ -448,9 +451,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
       return;
     }
     if (e.button === 0) {
-      const gridPt = getGridCoords(e);
+      const gridPt = getGridCoords(e, flowTool ? flow.altitude : 0);
       if (flowTool) {
-        const viewPt = project(gridPt.x, gridPt.y, 0, angle, tilt);
+        const viewPt = project(gridPt.x, gridPt.y, flow.altitude, angle, tilt);
         if (editWidth) {
           let best = Infinity;
           let nearest: { id: string; index: number; insert: boolean; point: Point & {width:number} } | null = null;
@@ -470,7 +473,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
             const hit = nearest;
             if (hit.insert) {
               const points = [...flow.strokes.find(s=>s.id===hit.id)!.points];
-              points.splice(hit.index, 0, { ...unproject(hit.point.x,hit.point.y,angle,tilt), width:hit.point.width });
+              points.splice(hit.index, 0, { ...unproject(hit.point.x,hit.point.y,angle,tilt,flow.altitude), width:hit.point.width });
               setFlow(prev=>({...prev,strokes:prev.strokes.map(s=>s.id===hit.id?{...s,points}:s)}));
             }
             setWidthPoint({id:hit.id,index:hit.index});
@@ -509,7 +512,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
       setTilt(Math.max(0.5, Math.min(5.0, r.tilt + dy * 0.008)));
       return;
     }
-    const gridPt = getGridCoords(e);
+    const gridPt = getGridCoords(e, brushStroke.current ? flow.altitude : 0);
     if (moveHouse.current) {
       const { id, start, origin } = moveHouse.current;
       setDistricts(prev => prev.map(d => d.id === id ? { ...d, offset: {
@@ -683,6 +686,20 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent) => {
             ["flowBrush","Кисть иконок"],["flowPoints","Поток по точкам"],["area","Поле"]] as const).map(([key,label])=>
               <button key={key} aria-pressed={tool===key} onClick={()=>setTool(key)}>{label}</button>)}
         </div></section>
+        <section className="flow-controls" aria-label="Параметры атомов">
+          <h4>Атомы потока</h4>
+          <label className="flow-range">Размер всех иконок <output>{(flow.size/14).toFixed(2)}×</output>
+            <input type="range" min="4" max="64" step=".14" value={flow.size}
+              onChange={e=>{const size=Number(e.target.value);setFlow(prev=>({...prev,size}));}}/>
+          </label>
+          <details open={flowTool}><summary>Положение в пространстве</summary>
+            {([["altitude","Высота над улицей",20],["lift","Подъёмы и спуски",10],["thickness","Вертикальный разброс",6]] as const).map(([key,label,max])=>
+              <label key={key} className="flow-range">{label} <output>{flow[key].toFixed(1)}</output>
+                <input type="range" min="0" max={max} step=".05" value={flow[key]}
+                  onChange={e=>{const value=Number(e.target.value);setFlow(prev=>({...prev,[key]:value}));}}/>
+              </label>)}
+          </details>
+        </section>
         <label style={{display:"block",marginBottom:12}}><input type="checkbox" checked={cleanView} onChange={e=>setCleanView(e.target.checked)}/> Вид композиции на голубом фоне</label>
         {flowTool && <section className="flow-controls">
           <label><input type="checkbox" checked={editWidth} onChange={e=>{

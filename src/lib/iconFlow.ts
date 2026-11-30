@@ -4,7 +4,7 @@ import { makeRng } from "./rng";
 export type Point = { x: number; y: number };
 export type Stroke = { id: string; space?: "screen"; points: (Point & { width?: number })[] };
 export type Icon = { id: string; name: string; src: string; scale: number; orient: boolean; offset: number };
-const motionDefaults = { rotation: 0, angleSpread: 30, randomAngle: false, randomSize: true, wave: .45, wavelength: 120 };
+const motionDefaults = { altitude: 2, lift: 1.25, thickness: .8, rotation: 0, angleSpread: 30, randomAngle: false, randomSize: true, wave: .45, wavelength: 120 };
 export type Flow = typeof motionDefaults & { icons: Icon[]; strokes: Stroke[]; size: number; spread: number; density: number };
 
 export function initialFlow(): Flow {
@@ -122,9 +122,10 @@ function streamGuides(points: Stroke["points"], strength: number) {
 }
 
 export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packing = new IconPacking()) {
-  const atoms: { at: Point; icon: Icon; size: number; angle: number; adjustment: number }[] = [];
+  const atoms: { at: Point; icon: Icon; size: number; angle: number; adjustment: number; z: number; slope: number }[] = [];
   if (!flow.icons.length || !flow.density) return atoms;
   const rng = makeRng(stroke.id);
+  const heights = makeRng(stroke.id + "-height");
   const angles = makeRng(stroke.id + "-angles");
   const spread = flow.randomSize ? flow.spread : 0;
   const smallest = Math.min(...flow.icons.map(icon => icon.scale)) * flow.size * (1 - .75 * spread);
@@ -135,6 +136,9 @@ export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packi
   let travelled = 0;
   const place = (p: Point, theta: number, width: number, along: number) => {
     const phaseAt = phase + along * 2 * Math.PI / flow.wavelength;
+    const altitudePhase = phaseAt * .5;
+    const centerZ = flow.altitude + flow.lift * Math.sin(altitudePhase);
+    const slope = flow.lift * Math.PI / flow.wavelength * Math.cos(altitudePhase);
     const pulse = .5 + .5 * Math.sin(phaseAt);
     const envelope = width * (1 - flow.wave * .55 * (1 - pulse));
     const core = flow.wave * envelope * .24 * Math.sin(phaseAt * .5);
@@ -150,8 +154,10 @@ export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packi
       // Keep centres outside the silhouette. An icon's outer edge can overhang a facade.
       const adjustment = flow.rotation + (flow.randomAngle ? angles.between(-flow.angleSpread, flow.angleSpread) : 0);
       const angle = adjustment + (icon.orient ? theta * 180 / Math.PI + icon.offset : 0);
+      const crossSection = Math.sqrt(Math.max(0, 1 - ((lateral-core) / (envelope*.7)) ** 2));
+      const z = Math.max(0, centerZ + heights.between(-1,1) * flow.thickness * crossSection);
       if (!blocked(at, 0, obstacles) && packing.reserve(at, size, angle))
-        atoms.push({ at, icon, size, angle, adjustment });
+        atoms.push({ at, icon, size, angle, adjustment, z, slope: z > 0 ? slope : 0 });
     }
   };
   if (anchors.length === 1) place(anchors[0], 0, anchors[0].width ?? 60, 0);
@@ -187,7 +193,8 @@ export function readFlow(value: unknown): Flow {
         s.points.every(p => Number.isFinite(p?.x) && Number.isFinite(p?.y) && (p.width === undefined || range(p.width, 8, 240)))) ||
       new Set(f.icons.map(i => i.id)).size !== f.icons.length) throw Error("Некорректный поток");
   const restored = { ...motionDefaults, ...f };
-  if (!range(restored.rotation,-180,180) || !range(restored.angleSpread,0,180) || !range(restored.wave,0,1) ||
+  if (!range(restored.altitude,0,20) || !range(restored.lift,0,10) || !range(restored.thickness,0,6) ||
+      !range(restored.rotation,-180,180) || !range(restored.angleSpread,0,180) || !range(restored.wave,0,1) ||
       !range(restored.wavelength,24,400) || typeof restored.randomSize !== "boolean" || typeof restored.randomAngle !== "boolean") throw Error("Некорректные параметры потока");
   return restored;
 }

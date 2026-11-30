@@ -55,7 +55,7 @@ export function FlowControls({ flow, setFlow, pointsMode, active, finish, librar
       <img src={icon.src} alt="" /></button>)}</div>
     {!selected && <fieldset><legend>Вся композиция</legend>
       {range("density","Плотность композиции",0,200,1,flow.density+"%")}
-      {range("size","Размер элементов",4,64,.14,(flow.size/14).toFixed(2)+"×")}
+      {libraryOnly && range("size","Размер элементов",4,64,.14,(flow.size/14).toFixed(2)+"×")}
       <label><input type="checkbox" checked={flow.randomSize} onChange={()=>setFlow(p=>({...p,randomSize:!p.randomSize}))}/> Разброс размера</label>
       {range("spread","Амплитуда размера",0,1,.01,"±"+Math.round(flow.spread*75)+"%",!flow.randomSize)}
       {range("rotation","Угол поворота",-180,180,1,flow.rotation+"°")}
