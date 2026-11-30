@@ -1,3 +1,7 @@
+import { useDrawingExport } from "./components/ExportFormat";
+import { CityInkControls, cityVariantId } from "./components/CityInkControls";
+import { tintIcon } from "./lib/tracePalette";
+import { makeRng } from "./lib/rng";
 import { surfaceMesh, placeGraphic, projectCityDecal, readGraphics, importArtwork, resolveDecal, type Artwork, type Graphic, type MappingMode, type Surface } from "./lib/surfaceGraphics";
 import { ArtworkDefs, SurfacePrint, GraphicGizmo, GraphicPanel, type StartGrip, type Grip } from "./components/SurfaceGraphics";
 import { depthFace, foregroundPath } from "./lib/occlusion";
@@ -5,7 +9,9 @@ import { HexColorInput } from "./components/HexColorInput";
 import { InspectorSection, StudioHeader } from "./components/StudioHeader";
 import { TraceEditor } from "./components/TraceEditor";
 import { emptyTrace, readTrace } from "./lib/iconTrace";
-import { IconPacking, touchesIcon } from "./lib/iconPacking";
+import { touchesIcon } from "./lib/iconPacking";
+import { settleFlow } from "./lib/flowContacts";
+import { useIconMetrics } from "./lib/iconHull";
 import { FlowControls } from "./components/FlowControls";
 import { initialFlow, readFlow, obstacle, scatter, type Point, type StrokePoint, type Flow } from "./lib/iconFlow";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
@@ -13,7 +19,7 @@ import { Delaunay } from "d3-delaunay";
 import * as PCModule from "polygon-clipping";
 import { spatialAtoms } from "./lib/spatialBrush";
 import { brushPoint, project, unproject, getDepth } from "./lib/iso";
-import { downloadSvg } from "./lib/svgExport";
+import { compositionSvg } from "./lib/svgExport";
 import type { District } from "./types";
 
 const PC: any = (PCModule as any).default ?? PCModule;
@@ -204,6 +210,18 @@ export default function App() {
   const [editWidth, setEditWidth] = useState(false);
   const [widthPoint, setWidthPoint] = useState<{ id: string; index: number } | null>(null);
   const [flow, setFlow] = useState(initialFlow);
+  const [traceFlow,setTraceFlow] = useState(initialFlow);
+  const downloads = useDrawingExport();
+  const {hulls:iconHulls,transforms:inkTransforms} = useIconMetrics(flow.icons);
+  const cityVariants = useMemo(()=>flow.icons.flatMap(icon=>{
+    const override = flow.typeColors?.[icon.id];
+    const colors = override ? [override] : flow.palette?.length ? [...new Set(flow.palette)] : [""];
+    return colors.map(color=>({id:cityVariantId(icon.id,color),original:icon.src,
+      src:color ? tintIcon(icon.src,color) : icon.src}));
+  }),[flow.icons,flow.typeColors,flow.palette]);
+  function cityInk(id:string, atom:string) {
+    return flow.typeColors?.[id] ?? (flow.palette?.length ? makeRng(atom).pick(flow.palette) : "");
+  }
   const [activeStroke, setActiveStroke] = useState<string | null>(null);
   const [spatialBrush,setSpatialBrush] = useState(true);
   const [brushDepth,setBrushDepth] = useState(0);
@@ -441,12 +459,11 @@ export default function App() {
     ...stroke, points: stroke.points.map(p => ({ ...project(p.x, p.y, stroke.space==="world" ? p.z! + flow.altitude - stroke.frame!.altitude : flow.altitude, angle, tilt), width: p.width })),
   })), [flow.strokes, angle, tilt, flow.altitude]);
   const worldAtoms = useMemo(() => {
-    const packing = new IconPacking();
     return flow.strokes.flatMap(stroke => {
       if (stroke.space==="world") return spatialAtoms(stroke,flow);
       return scatter({
         ...stroke, points: stroke.points.map(p=>({...project(p.x,p.y,0,45,.5),width:p.width})),
-      },flow,footprints,packing).map(atom=>{
+      },flow,footprints).map(atom=>{
         const theta = (atom.angle-atom.adjustment-atom.icon.offset)*Math.PI/180;
         const world = {...unproject(atom.at.x,atom.at.y,45,.5),z:atom.z};
         const ahead = {...unproject(atom.at.x+Math.cos(theta),atom.at.y+Math.sin(theta),45,.5),z:atom.z+atom.slope};
@@ -456,8 +473,7 @@ export default function App() {
   }, [flow, footprints]);
   const depthFaces = useMemo(()=>houseShapes.flatMap(h=>h.depthFaces),[houseShapes]);
   const atoms = useMemo(() => {
-    const packing = new IconPacking();
-    return worldAtoms.flatMap(atom => {
+    const projected = worldAtoms.map(atom => {
       const {world,ahead} = atom;
       const at = project(world.x,world.y,world.z,angle,tilt);
       let rotation = atom.angle;
@@ -465,9 +481,11 @@ export default function App() {
         const tip = project(ahead.x,ahead.y,ahead.z,angle,tilt);
         rotation = Math.atan2(tip.y-at.y,tip.x-at.x)*180/Math.PI + atom.icon.offset + atom.adjustment;
       }
-      return packing.reserve(at, atom.size, rotation) ? [{ ...atom, at, angle: rotation, occlusion: foregroundPath(at.x,at.y,atom.size/Math.SQRT2+1,depthFaces,at.depth) }] : [];
+      return {...atom,at,angle:rotation};
     });
-  }, [worldAtoms, angle, tilt, depthFaces]);
+    return settleFlow(projected,iconHulls).map(atom=>({...atom,
+      occlusion:foregroundPath(atom.at.x,atom.at.y,atom.size/Math.SQRT2+1,depthFaces,atom.at.depth)}));
+  }, [worldAtoms, angle, tilt, depthFaces, iconHulls]);
   function eraseIcons(point:Point) {
     const gesture = iconGesture.current;
     if (!gesture) return;
@@ -478,7 +496,7 @@ export default function App() {
         const mask = document.getElementById("street-cover-"+index);
         return !Array.from(mask?.querySelectorAll("path") ?? []).some(path=>path.isPointInFill(p));
       } : undefined;
-      if (touchesIcon(gesture.last,point,atom,visibleAt)) removed.push(atom.id);
+      if (touchesIcon(gesture.last,point,atom,visibleAt,iconHulls.get(atom.icon.src))) removed.push(atom.id);
     });
     gesture.last = point;
     if (!removed.length) return;
@@ -503,7 +521,8 @@ export default function App() {
     if (!flowRef.current || !housesRef.current) return;
     const layers = mode === "composition" ? [housesRef.current, flowRef.current] :
       [mode === "houses" ? housesRef.current : flowRef.current];
-    downloadSvg(layers, [flowRef.current, housesRef.current], "pridel-" + mode + ".svg", mode === "composition" && cleanView ? "#c8eaff" : undefined);
+    void downloads.save(compositionSvg(layers, housesRef.current, atoms.filter(a=>!erasedAtoms.has(a.id)), iconHulls,
+      mode === "composition" && cleanView ? "#c8eaff" : undefined), "pridel-" + mode);
   }
   function addStrokePoint(id: string, point: StrokePoint, minimumDistance: number) {
     setFlow(prev => ({ ...prev, strokes: prev.strokes.map(stroke => {
@@ -812,7 +831,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
   };
 
   const saveProject = () => {
-    const data = { houseCount:manualCount && countValid ? Number(houseCount) : null, erasedAtoms:[...erasedAtoms], graphics, cleanView, trace, traceMode, flow, angle, tilt, camera, districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
+    const data = { houseCount:manualCount && countValid ? Number(houseCount) : null, erasedAtoms:[...erasedAtoms], graphics, cleanView, trace, traceMode, traceFlow, flow, angle, tilt, camera, districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a"); link.href = url; link.download = "pridel-city.json"; link.click(); URL.revokeObjectURL(url);
@@ -825,6 +844,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
       try {
         const data = JSON.parse(event.target?.result as string);
         const restoredFlow = readFlow(data.flow);
+        const restoredTraceFlow = readFlow(data.traceFlow ?? {...restoredFlow,strokes:[]});
         const restoredTrace = readTrace(data.trace);
         const restoredGraphics=readGraphics(data.graphics);
         const hidden:unknown = data.erasedAtoms ?? [];
@@ -832,7 +852,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         setErasedAtoms(new Set(hidden));
         setHouseCount(Number.isSafeInteger(data.houseCount) && data.houseCount>=0 ? String(data.houseCount) : "");
         setGraphics(restoredGraphics);setGraphicId(restoredGraphics[restoredGraphics.length-1]?.id??"");chooseArt(null);
-        setCleanView(data.cleanView === true); setTrace(restoredTrace); setTraceMode(data.traceMode === true);
+        setCleanView(data.cleanView === true); setTraceFlow(restoredTraceFlow); setTrace(restoredTrace); setTraceMode(data.traceMode === true);
         pushHistory();
         finishStroke();
         setFlow({ ...restoredFlow, strokes: restoredFlow.strokes.map(stroke => stroke.space !== "screen" ? stroke : {
@@ -860,7 +880,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
     reader.readAsText(file); e.target.value = "";
   };
 
-  if (traceMode) return <TraceEditor flow={flow} setFlow={setFlow} trace={trace} setTrace={setTrace}
+  if (traceMode) return <TraceEditor flow={traceFlow} setFlow={setTraceFlow} trace={trace} setTrace={setTrace}
     back={() => setTraceMode(false)} save={saveProject} load={loadProject} />;
   const nib = tool==="flowBrush" && spatialBrush && !editWidth && brushCursor
     ? brushPoint(brushCursor.x,brushCursor.y,brushDepth,angle,tilt,flow.altitude) : null;
@@ -920,6 +940,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
               value={selectedWidthPoint?.width ?? brushWidth} onChange={e=>changeWidth(+e.target.value)}/></label>
         </section>}
         {flowTool && <FlowControls flow={flow} setFlow={setFlow} pointsMode={tool === "flowPoints"}
+          allEditor={<CityInkControls flow={flow} setFlow={setFlow}/>}
+          typeEditor={icon=><CityInkControls flow={flow} setFlow={setFlow} icon={icon}/>}
+          previewSrc={icon=>cityVariants.find(v=>v.id===cityVariantId(icon.id,cityInk(icon.id,icon.id)))?.src ?? icon.src}
           active={!!activeStroke} finish={finishStroke} />}
         {tool === "area" && (
           <div style={{ marginBottom: 16, padding: 12, background: "#fff3e0", borderRadius: 4 }}>
@@ -1068,9 +1091,10 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
           <button onClick={() => fileInputRef.current?.click()} style={{ padding: 8, background: "#fff3e0", border: "1px solid #ffcc80", cursor: "pointer" }}>Загрузить (JSON)</button>
           <input type="file" accept=".json" ref={fileInputRef} onChange={loadProject} style={{ display: "none" }} />
           <button onClick={() => { pushHistory(); setDistricts([]); }} style={{ padding: 8, background: "#ffebee", border: "1px solid #ef9a9a", cursor: "pointer" }}>Очистить дома</button>
-          <button onClick={() => handleExport("composition")}>Скачать SVG · Вся композиция</button>
-          <button onClick={() => handleExport("houses")}>Скачать SVG · Дома</button>
-          <button onClick={() => handleExport("flow")}>Скачать SVG · Поток иконок</button>
+          {downloads.picker}
+          <button disabled={downloads.busy || flow.icons.some(i=>!iconHulls.has(i.src))} onClick={() => handleExport("composition")}>Скачать {downloads.label} · Вся композиция</button>
+          <button disabled={downloads.busy || flow.icons.some(i=>!iconHulls.has(i.src))} onClick={() => handleExport("houses")}>Скачать {downloads.label} · Дома</button>
+          <button disabled={downloads.busy || flow.icons.some(i=>!iconHulls.has(i.src))} onClick={() => handleExport("flow")}>Скачать {downloads.label} · Поток иконок</button>
         </div></InspectorSection>
       </aside>
 
@@ -1206,8 +1230,8 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                     <polygon data-part={face.part} points={face.vertices.map(p=>p.x+","+p.y).join(" ")} fill={fill} stroke="none" shapeRendering="crispEdges" />
                     <SurfacePrint face={face} graphics={surfaceGraphics} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/>
                   </g>)}
-                  {showOutline && <path data-part="outline" d={path} fill="none" stroke="#1A1A1A"
-                    strokeWidth={1.5} strokeLinejoin="round" pointerEvents="none" />}
+                  <path data-part="outline" d={path} fill="none" stroke={showOutline ? "#1A1A1A" : "none"}
+                    strokeWidth={1.5} strokeLinejoin="round" pointerEvents="none" />
                   {tool === "select" && selectedId === district.id &&
                     <path className="ui-no-export" d={path} fill="none" stroke="#D59600" strokeWidth={3} pointerEvents="none" />}
                 </g>
@@ -1216,7 +1240,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
             </g>
 
             <g ref={flowRef} id="icon-flow" pointerEvents="none">
-              <defs>{flow.icons.map(icon => <image key={icon.id} id={"atom-" + icon.id} href={icon.src}
+              <defs>{cityVariants.map(v => <image key={v.id} id={v.id} href={v.src} transform={inkTransforms.get(v.original)}
                 x={-.5} y={-.5} width={1} height={1} preserveAspectRatio="xMidYMid meet" />)}</defs>
               {atoms.map(({ id, at, size, angle: rotation, icon, occlusion }, i) => erasedAtoms.has(id) ? null : <g key={id} data-atom={id}>
                 {!!occlusion.length && <mask id={"street-cover-"+i} maskUnits="userSpaceOnUse"
@@ -1224,7 +1248,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                   <rect x={at.x-size} y={at.y-size} width={2*size} height={2*size} fill="white"/>
                   {occlusion.map((path,j)=><path key={j} d={path} fill="black" stroke="black" strokeWidth={showOutline?1:0}/>)}
                 </mask>}
-                <g mask={occlusion.length ? "url(#street-cover-"+i+")" : undefined}><use href={"#atom-" + icon.id}
+                <g mask={occlusion.length ? "url(#street-cover-"+i+")" : undefined}><use href={"#"+cityVariantId(icon.id,cityInk(icon.id,id))}
                 transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} /></g></g>)}
             </g>
             {tool==="graphics" && selectedGraphic && !pendingArt && anchorFace &&

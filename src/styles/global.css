@@ -114,3 +114,7 @@ svg[data-placing] [data-surface]:hover > [data-part=wall],
 svg[data-placing]:not([data-placing=wrap]) [data-surface]:hover > [data-part=roof] {
   stroke:#3153b6; stroke-width:2; vector-effect:non-scaling-stroke; cursor:crosshair;
 }
+
+.export-format { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; margin:8px 0; }
+.export-format select { padding:5px 8px; font:inherit; }
+.export-format [role=alert] { width:100%; color:#92321f; }

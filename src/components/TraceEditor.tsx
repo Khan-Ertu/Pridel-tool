@@ -5,7 +5,8 @@ import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateActio
 import type { Flow } from "../lib/iconFlow";
 import { traceImage, type Raster, type TraceSettings } from "../lib/iconTrace";
 import { FlowControls } from "./FlowControls";
-import { saveSvg } from "../lib/svgExport";
+import { useDrawingExport } from "./ExportFormat";
+import { useIconMetrics } from "../lib/iconHull";
 
 interface Props {
   flow: Flow; setFlow: Dispatch<SetStateAction<Flow>>;
@@ -13,6 +14,8 @@ interface Props {
   back: () => void; save: () => void; load: (e: React.ChangeEvent<HTMLInputElement>) => void;
 }
 export function TraceEditor({ flow, setFlow, trace, setTrace, back, save, load }: Props) {
+  const downloads=useDrawingExport();
+  const metrics=useIconMetrics(flow.icons);
   const [raster, setRaster] = useState<Raster | null>(null);
   const [error, setError] = useState("");
   const svg = useRef<SVGSVGElement>(null);
@@ -38,11 +41,11 @@ export function TraceEditor({ flow, setFlow, trace, setTrace, back, save, load }
     img.src = trace.source;
     return () => { current = false; };
   }, [trace.source]);
-  const atoms = useMemo(() => raster ? traceImage(raster, trace, flow) : [],
-    [raster, trace.threshold, trace.light, trace.edges, trace.excluded, flow]);
+  const atoms = useMemo(() => raster ? traceImage(raster, trace, flow, metrics.hulls) : [],
+    [raster, trace.threshold, trace.light, trace.edges, trace.excluded, flow, metrics.hulls]);
   const variants = useMemo(() => flow.icons.flatMap(icon =>
     [...new Set(trace.typeColors[icon.id] ? [trace.typeColors[icon.id]] : trace.palette)].map(color => ({
-      id: "trace-" + icon.id + "-" + color.slice(1), src: tintIcon(icon.src, color),
+      id: "trace-" + icon.id + "-" + color.slice(1), src: tintIcon(icon.src, color), original:icon.src,
     }))), [flow.icons, trace.typeColors, trace.palette]);
   const variantId = (a: typeof atoms[number]) => {
     const color = trace.typeColors[a.id] ?? trace.palette[Math.floor(a.colorSeed * trace.palette.length)];
@@ -81,16 +84,17 @@ export function TraceEditor({ flow, setFlow, trace, setTrace, back, save, load }
         <button disabled={!trace.typeColors[icon.id]} onClick={()=>{
           const colors={...trace.typeColors}; delete colors[icon.id]; patch({typeColors:colors});
         }}>Из общей палитры</button></div>}/>
-      <button disabled={!raster} onClick={()=>{
+      {downloads.picker}
+      <button disabled={!raster || downloads.busy || flow.icons.some(i=>!metrics.hulls.has(i.src))} onClick={()=>{
         if (!svg.current) return;
         const copy=svg.current.cloneNode(true) as SVGSVGElement;
-        copy.querySelector(".trace-underlay")?.remove(); saveSvg(copy,"pridel-trace.svg");
-      }}>Скачать SVG трассировки</button>
+        copy.querySelector(".trace-underlay")?.remove(); void downloads.save(copy,"pridel-trace");
+      }}>Скачать {downloads.label} трассировки</button>
       <button onClick={save}>Сохранить проект</button><label>Загрузить проект<input type="file" accept=".json" onChange={load}/></label>
     </aside>
     <section className="trace-paper">{raster ? <>
       <svg ref={svg} width={raster.width} height={raster.height} viewBox={`0 0 ${raster.width} ${raster.height}`}>
-        <defs>{variants.map(i=><image key={i.id} id={i.id} href={i.src} x="-.5" y="-.5" width="1" height="1"/>)}</defs>
+        <defs>{variants.map(i=><image key={i.id} id={i.id} href={i.src} transform={metrics.transforms.get(i.original)} x="-.5" y="-.5" width="1" height="1"/>)}</defs>
         {trace.opacity>0 && <image className="trace-underlay" href={trace.source} width={raster.width} height={raster.height} opacity={trace.opacity}/>}
         {atoms.map((a,i)=><use key={i} href={variantId(a)} transform={`translate(${a.x} ${a.y}) rotate(${a.rotation}) scale(${a.size})`}/>)}
       </svg><small>{raster.width} × {raster.height} px · {atoms.length} иконок</small>

@@ -6,12 +6,14 @@ interface Props {
   setFlow: Dispatch<SetStateAction<Flow>>;
   libraryOnly?: boolean;
   typeEditor?: (icon: Icon) => React.ReactNode;
+  previewSrc?: (icon:Icon)=>string;
+  allEditor?: React.ReactNode;
   pointsMode: boolean;
   active: boolean;
   finish: () => void;
 }
 
-export function FlowControls({ flow, setFlow, pointsMode, active, finish, libraryOnly, typeEditor }: Props) {
+export function FlowControls({ flow, setFlow, pointsMode, active, finish, libraryOnly, typeEditor, allEditor, previewSrc }: Props) {
   const [choice, select] = useState("");
   const [error, setError] = useState("");
   const selected = flow.icons.find(icon => icon.id === choice);
@@ -50,11 +52,12 @@ export function FlowControls({ flow, setFlow, pointsMode, active, finish, librar
       const files = Array.from(e.target.files ?? []); e.target.value = ""; void upload(files);
     }} /></label>
     {error && <p role="alert">{error}</p>}
+    {range("density","Плотность композиции",0,200,1,flow.density+"%")}
     <div className="flow-icons"><button aria-pressed={!selected} onClick={()=>select("")}>Все иконки</button>{flow.icons.map(icon => <button key={icon.id} title={icon.name}
       aria-label={icon.name} aria-pressed={icon === selected} onClick={() => select(icon.id)}>
-      <img src={icon.src} alt="" /></button>)}</div>
+      <img src={previewSrc?.(icon) ?? icon.src} alt="" /></button>)}</div>
     {!selected && <fieldset><legend>Вся композиция</legend>
-      {range("density","Плотность композиции",0,200,1,flow.density+"%")}
+      {allEditor}
       {libraryOnly && range("size","Размер элементов",4,64,.14,(flow.size/14).toFixed(2)+"×")}
       <label><input type="checkbox" checked={flow.randomSize} onChange={()=>setFlow(p=>({...p,randomSize:!p.randomSize}))}/> Разброс размера</label>
       {range("spread","Амплитуда размера",0,1,.01,"±"+Math.round(flow.spread*75)+"%",!flow.randomSize)}
