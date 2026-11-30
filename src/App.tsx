@@ -7,11 +7,12 @@ import { TraceEditor } from "./components/TraceEditor";
 import { emptyTrace, readTrace } from "./lib/iconTrace";
 import { IconPacking, touchesIcon } from "./lib/iconPacking";
 import { FlowControls } from "./components/FlowControls";
-import { initialFlow, readFlow, obstacle, scatter, type Point, type Flow } from "./lib/iconFlow";
+import { initialFlow, readFlow, obstacle, scatter, type Point, type StrokePoint, type Flow } from "./lib/iconFlow";
 import { useState, useRef, useMemo, useEffect, useCallback } from "react";
 import { Delaunay } from "d3-delaunay";
 import * as PCModule from "polygon-clipping";
-import { project, unproject, getDepth } from "./lib/iso";
+import { spatialAtoms } from "./lib/spatialBrush";
+import { brushPoint, project, unproject, getDepth } from "./lib/iso";
 import { downloadSvg } from "./lib/svgExport";
 import type { District } from "./types";
 
@@ -204,12 +205,18 @@ export default function App() {
   const [widthPoint, setWidthPoint] = useState<{ id: string; index: number } | null>(null);
   const [flow, setFlow] = useState(initialFlow);
   const [activeStroke, setActiveStroke] = useState<string | null>(null);
+  const [spatialBrush,setSpatialBrush] = useState(true);
+  const [brushDepth,setBrushDepth] = useState(0);
+  const depthRef = useRef(0);
+  const [brushCursor,setBrushCursor] = useState<Point|null>(null);
+  const strokeCursor = useRef<Point|null>(null);
+  const brushPointer = useRef<number|null>(null);
   const brushStroke = useRef<string | null>(null);
   const moveHouse = useRef<{ id: string; start: Point; origin: Point } | null>(null);
   const flowTool = tool === "flowBrush" || tool === "flowPoints";
   function finishStroke() {
     setActiveStroke(null);
-    brushStroke.current = null;
+    brushStroke.current = null; brushPointer.current = null; strokeCursor.current = null;
   }
   useEffect(() => { finishStroke(); setWidthPoint(null); setEditWidth(false); }, [tool]);
   const [areaMode, setAreaMode] = useState<"add" | "subtract">("add");
@@ -431,32 +438,36 @@ export default function App() {
     return obstacle([...ring, ring[0]]);
   }), [buildings, lowestAltitude]);
   const projectedStrokes = useMemo(() => flow.strokes.map(stroke => ({
-    ...stroke, points: stroke.points.map(p => ({ ...project(p.x, p.y, flow.altitude, angle, tilt), width: p.width })),
+    ...stroke, points: stroke.points.map(p => ({ ...project(p.x, p.y, stroke.space==="world" ? p.z! + flow.altitude - stroke.frame!.altitude : flow.altitude, angle, tilt), width: p.width })),
   })), [flow.strokes, angle, tilt, flow.altitude]);
-  const planAtoms = useMemo(() => {
+  const worldAtoms = useMemo(() => {
     const packing = new IconPacking();
-    return flow.strokes.flatMap(stroke => scatter({
-      ...stroke, points: stroke.points.map(p => ({ ...project(p.x,p.y,0,45,.5), width:p.width })),
-    }, flow, footprints, packing));
+    return flow.strokes.flatMap(stroke => {
+      if (stroke.space==="world") return spatialAtoms(stroke,flow);
+      return scatter({
+        ...stroke, points: stroke.points.map(p=>({...project(p.x,p.y,0,45,.5),width:p.width})),
+      },flow,footprints,packing).map(atom=>{
+        const theta = (atom.angle-atom.adjustment-atom.icon.offset)*Math.PI/180;
+        const world = {...unproject(atom.at.x,atom.at.y,45,.5),z:atom.z};
+        const ahead = {...unproject(atom.at.x+Math.cos(theta),atom.at.y+Math.sin(theta),45,.5),z:atom.z+atom.slope};
+        return {...atom,world,ahead};
+      });
+    });
   }, [flow, footprints]);
   const depthFaces = useMemo(()=>houseShapes.flatMap(h=>h.depthFaces),[houseShapes]);
   const atoms = useMemo(() => {
     const packing = new IconPacking();
-    const inView = (p: Point, z: number) => {
-      const grid = unproject(p.x, p.y, 45, .5);
-      return project(grid.x, grid.y, z, angle, tilt);
-    };
-    return planAtoms.flatMap(atom => {
-      const at = inView(atom.at, atom.z);
+    return worldAtoms.flatMap(atom => {
+      const {world,ahead} = atom;
+      const at = project(world.x,world.y,world.z,angle,tilt);
       let rotation = atom.angle;
       if (atom.icon.orient) {
-        const theta = (atom.angle - atom.adjustment - atom.icon.offset) * Math.PI / 180;
-        const ahead = inView({ x: atom.at.x + Math.cos(theta), y: atom.at.y + Math.sin(theta) }, atom.z + atom.slope);
-        rotation = Math.atan2(ahead.y - at.y, ahead.x - at.x) * 180 / Math.PI + atom.icon.offset + atom.adjustment;
+        const tip = project(ahead.x,ahead.y,ahead.z,angle,tilt);
+        rotation = Math.atan2(tip.y-at.y,tip.x-at.x)*180/Math.PI + atom.icon.offset + atom.adjustment;
       }
       return packing.reserve(at, atom.size, rotation) ? [{ ...atom, at, angle: rotation, occlusion: foregroundPath(at.x,at.y,atom.size/Math.SQRT2+1,depthFaces,at.depth) }] : [];
     });
-  }, [planAtoms, angle, tilt, depthFaces]);
+  }, [worldAtoms, angle, tilt, depthFaces]);
   function eraseIcons(point:Point) {
     const gesture = iconGesture.current;
     if (!gesture) return;
@@ -494,17 +505,26 @@ export default function App() {
       [mode === "houses" ? housesRef.current : flowRef.current];
     downloadSvg(layers, [flowRef.current, housesRef.current], "pridel-" + mode + ".svg", mode === "composition" && cleanView ? "#c8eaff" : undefined);
   }
-  function addStrokePoint(id: string, point: Point, minimumDistance: number) {
+  function addStrokePoint(id: string, point: StrokePoint, minimumDistance: number) {
     setFlow(prev => ({ ...prev, strokes: prev.strokes.map(stroke => {
       if (stroke.id !== id) return stroke;
       const last = stroke.points[stroke.points.length - 1];
-      if (Math.hypot(point.x - last.x, point.y - last.y) < minimumDistance) return stroke;
+      if (Math.hypot(point.x - last.x, point.y - last.y, (point.z??0)-(last.z??0)) < minimumDistance) return stroke;
       return { ...stroke, points: [...stroke.points, { ...point, width: brushWidth }] };
     }) }));
   }
 
   const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
+    if (tool==="flowBrush" && spatialBrush && !editWidth && (brushStroke.current || e.shiftKey)) {
+      const delta = e.deltaY || e.deltaX;
+      if (!delta) return;
+      const depth = Math.max(-80,Math.min(80,depthRef.current-Math.sign(delta)*.5));
+      depthRef.current = depth; setBrushDepth(depth);
+      const cursor = strokeCursor.current ?? scenePoint(e.clientX,e.clientY);
+      setBrushCursor(cursor);
+      if (brushStroke.current) addStrokePoint(brushStroke.current,brushPoint(cursor.x,cursor.y,depth,angle,tilt,flow.altitude),.015);
+      return;
+    }
     const newZoom = e.deltaY < 0 ? camera.zoom * 1.1 : camera.zoom / 1.1;
     setCamera((prev) => ({ ...prev, zoom: Math.max(0.2, Math.min(newZoom, 4)) }));
   };
@@ -541,6 +561,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
   };
 
   const handlePointerDown = (e: React.PointerEvent, id?: string) => {
+    if (brushPointer.current!==null) return;
     if (e.button === 1) {
       e.preventDefault();
       setIsPanning(true);
@@ -566,12 +587,14 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         else if(pendingArt && face) place(pendingArt,face,scenePoint(e.clientX,e.clientY));
         return;
       }
-      const gridPt = getGridCoords(e, flowTool ? flow.altitude : 0);
       if (flowTool) {
-        const viewPt = project(gridPt.x, gridPt.y, flow.altitude, angle, tilt);
+        const viewPt = scenePoint(e.clientX,e.clientY);
+        const inSpace = tool==="flowBrush" && spatialBrush;
+        const gridPt = inSpace ? brushPoint(viewPt.x,viewPt.y,depthRef.current,angle,tilt,flow.altitude)
+          : unproject(viewPt.x,viewPt.y,angle,tilt,flow.altitude);
         if (editWidth) {
           let best = Infinity;
-          let nearest: { id: string; index: number; insert: boolean; point: Point & {width:number} } | null = null;
+          let nearest: { id: string; index: number; insert: boolean; t:number; point: Point & {width:number} } | null = null;
           for (const stroke of projectedStrokes) {
             for (let i = 0; i < stroke.points.length; i++) {
               const a = stroke.points[i], b = stroke.points[i + 1] ?? a;
@@ -581,14 +604,16 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
               else if ((1-t)*Math.hypot(dx,dy)<5) t=1;
               const point = { x:a.x+t*dx, y:a.y+t*dy, width:(a.width??60)*(1-t)+(b.width??60)*t };
               const d = Math.hypot(point.x-viewPt.x,point.y-viewPt.y);
-              if (d < best) { best=d; nearest={id:stroke.id,index:i+(t>0?1:0),insert:t>0&&t<1,point}; }
+              if (d < best) { best=d; nearest={id:stroke.id,index:i+(t>0?1:0),insert:t>0&&t<1,t,point}; }
             }
           }
           if (nearest) {
             const hit = nearest;
             if (hit.insert) {
               const points = [...flow.strokes.find(s=>s.id===hit.id)!.points];
-              points.splice(hit.index, 0, { ...unproject(hit.point.x,hit.point.y,angle,tilt,flow.altitude), width:hit.point.width });
+              const a=points[hit.index-1], b=points[hit.index];
+              points.splice(hit.index,0,{x:a.x+(b.x-a.x)*hit.t,y:a.y+(b.y-a.y)*hit.t,
+                ...(a.z!==undefined && b.z!==undefined ? {z:a.z+(b.z-a.z)*hit.t} : {}),width:hit.point.width});
               setFlow(prev=>({...prev,strokes:prev.strokes.map(s=>s.id===hit.id?{...s,points}:s)}));
             }
             setWidthPoint({id:hit.id,index:hit.index});
@@ -599,15 +624,17 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         if (tool === "flowPoints" && activeStroke) addStrokePoint(activeStroke, gridPt, .03);
         else {
           const id = crypto.randomUUID();
-          setFlow(prev => ({ ...prev, strokes: [...prev.strokes, { id, points: [{ ...gridPt, width: brushWidth }] }] }));
+          setFlow(prev => ({ ...prev, strokes: [...prev.strokes, { id, ...(inSpace ? {space:"world" as const,frame:{angle,tilt,altitude:flow.altitude}} : {}), points: [{ ...gridPt, width: brushWidth }] }] }));
           setActiveStroke(id);
           if (tool === "flowBrush") {
-            brushStroke.current = id;
+            brushStroke.current = id; brushPointer.current = e.pointerId;
+            if (inSpace) { strokeCursor.current=viewPt; setBrushCursor(viewPt); }
             svgRef.current?.setPointerCapture(e.pointerId);
           }
         }
         return;
       }
+      const gridPt = getGridCoords(e);
       if (tool === "area") { setDragStart(gridPt); setDragEnd(gridPt); return; }
       if (tool === "district" && !id) { pushHistory(); addHouseAt(gridPt.x, gridPt.y); return; }
       if (tool === "brush" && !id) { pushHistory(); setIsPainting(true); addHouseAt(gridPt.x, gridPt.y); return; }
@@ -628,6 +655,16 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
       setAngle(r.angle + dx * 0.5);
       setTilt(Math.max(0.5, Math.min(5.0, r.tilt + dy * 0.008)));
       return;
+    }
+    if (brushPointer.current!==null && brushPointer.current!==e.pointerId) return;
+    if (tool==="flowBrush" && spatialBrush && !editWidth && !isPanning) {
+      const at=scenePoint(e.clientX,e.clientY);
+      setBrushCursor(at);
+      if (brushStroke.current) {
+        strokeCursor.current=at;
+        addStrokePoint(brushStroke.current,brushPoint(at.x,at.y,depthRef.current,angle,tilt,flow.altitude),.06);
+        return;
+      }
     }
     const gridPt = getGridCoords(e, brushStroke.current ? flow.altitude : 0);
     if (moveHouse.current) {
@@ -651,7 +688,12 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         eraseIcons(scenePoint(e.clientX,e.clientY)); iconGesture.current=null;
       }
       graphicDrag.current = null; moveHouse.current = null;
-      if (brushStroke.current) finishStroke();
+      if (brushStroke.current && brushPointer.current===e.pointerId) {
+        const at=scenePoint(e.clientX,e.clientY);
+        const end=spatialBrush ? brushPoint(at.x,at.y,depthRef.current,angle,tilt,flow.altitude) : unproject(at.x,at.y,angle,tilt,flow.altitude);
+        addStrokePoint(brushStroke.current,end,.015);
+        finishStroke();
+      }
     }
     if (e.button === 1 || e.button === 0) {
       setIsPanning(false); setDraggingDistrictId(null); setDragStart(null); setDragEnd(null); setIsPainting(false);
@@ -820,6 +862,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
 
   if (traceMode) return <TraceEditor flow={flow} setFlow={setFlow} trace={trace} setTrace={setTrace}
     back={() => setTraceMode(false)} save={saveProject} load={loadProject} />;
+  const nib = tool==="flowBrush" && spatialBrush && !editWidth && brushCursor
+    ? brushPoint(brushCursor.x,brushCursor.y,brushDepth,angle,tilt,flow.altitude) : null;
+  const nibFloor = nib && project(nib.x,nib.y,0,angle,tilt);
   const selectedDistrict = districts.find((d) => d.id === selectedId);
 
   return (
@@ -831,6 +876,16 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
             ["flowBrush","Кисть иконок"],["flowPoints","Поток по точкам"],["area","Поле"],["graphics","Графика на зданиях"]] as const).map(([key,label])=>
               <button key={key} aria-pressed={tool===key} onClick={()=>setTool(key)}>{label}</button>)}
         </div></section>
+        {tool==="flowBrush" && <section className="flow-controls"><h4>Кисть иконок</h4>
+          <div className="tool-grid">
+            <button aria-pressed={spatialBrush} onClick={()=>{finishStroke();setSpatialBrush(true)}}>В пространстве</button>
+            <button aria-pressed={!spatialBrush} onClick={()=>{finishStroke();setSpatialBrush(false)}}>По улицам</button>
+          </div>
+          {spatialBrush && <><label className="flow-range">Глубина кисти <output>{brushDepth.toFixed(1)}</output>
+            <input type="range" min="-80" max="80" step=".5" value={brushDepth}
+              onChange={e=>{depthRef.current=Number(e.target.value);setBrushDepth(depthRef.current)}}/>
+          </label><p>Ведите мышью, удерживая левую кнопку. Колесо во время мазка меняет глубину: вверх — к зрителю, вниз — от зрителя. До мазка используйте Shift + колесо.</p></>}
+        </section>}
         {tool==="eraser" && <section className="flow-controls"><h4>Что стирать</h4><div className="tool-grid">
           <button aria-pressed={eraserTarget==="houses"} onClick={()=>setEraserTarget("houses")}>Дома</button>
           <button aria-pressed={eraserTarget==="icons"} onClick={()=>setEraserTarget("icons")}>Иконки потока</button>
@@ -1032,7 +1087,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
           onPointerDown={(e) => handlePointerDown(e)}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          onPointerLeave={e => { if (!e.currentTarget.hasPointerCapture(e.pointerId)) handlePointerUp(e); }}
+          onPointerLeave={e => { if (!e.currentTarget.hasPointerCapture(e.pointerId)) { setBrushCursor(null); handlePointerUp(e); } }}
           onDragOver={e=>{if(e.dataTransfer.types.includes("Files"))e.preventDefault()}}
           onDrop={e=>{
             e.preventDefault();
@@ -1041,8 +1096,12 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
             const at=scenePoint(e.clientX,e.clientY);
             void uploadArt(file,surfaceAt(at),at);
           }}
-          onLostPointerCapture={e=>{if(e.target===e.currentTarget && iconGesture.current?.pointer===e.pointerId) iconGesture.current=null}}
-          onPointerCancel={() => { iconGesture.current=null; graphicDrag.current=null; moveHouse.current = null; brushStroke.current = null; setIsPainting(false); }}
+          onLostPointerCapture={e=>{
+            if(e.target!==e.currentTarget) return;
+            if(iconGesture.current?.pointer===e.pointerId) iconGesture.current=null;
+            if(brushPointer.current===e.pointerId) finishStroke();
+          }}
+          onPointerCancel={() => { iconGesture.current=null; graphicDrag.current=null; moveHouse.current = null; finishStroke(); setIsPainting(false); }}
           onContextMenu={(e) => e.preventDefault()}
         >
           <defs>
@@ -1171,6 +1230,10 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
             {tool==="graphics" && selectedGraphic && !pendingArt && anchorFace &&
               <GraphicGizmo graphic={selectedGraphic} face={anchorFace} start={startGrip} />}
             <g className="ui-no-export">
+              {brushCursor && nibFloor && <g pointerEvents="none" stroke="#38734e" fill="none">
+                <line x1={brushCursor.x} y1={brushCursor.y} x2={nibFloor.x} y2={nibFloor.y} strokeDasharray="3 4"/>
+                <circle cx={nibFloor.x} cy={nibFloor.y} r={3}/><circle cx={brushCursor.x} cy={brushCursor.y} r={5}/>
+              </g>}
               {editWidth && selectedWidthPoint && <circle cx={selectedWidthPoint.x} cy={selectedWidthPoint.y} r={5} fill="white" stroke="#38734e" pointerEvents="none"/>}
               {tool === "flowPoints" && projectedStrokes.find(s => s.id === activeStroke)?.points.map((p, i) => {
                 return <circle key={i} cx={p.x} cy={p.y} r={4} fill="white" stroke="#38734e" pointerEvents="none" />;
