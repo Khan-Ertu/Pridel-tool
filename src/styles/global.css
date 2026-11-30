@@ -102,3 +102,12 @@ html, body, #root {
 .house-swatch .hex-control { padding-right:10px; }
 .flow-range output { float:right; font-variant-numeric:tabular-nums; }
 .flow-range:has(input:disabled) { opacity:.5; }
+.surface-panel select, .surface-panel input[type=file] { display:block; width:100%; margin-top:4px; }
+.surface-panel form { display:flex; gap:5px; }
+.surface-panel form input { min-width:0; flex:1; border:1px solid var(--rule); border-radius:5px; padding:6px; }
+.surface-panel [role=alert] { color:#92321f; }
+.surface-panel fieldset button { margin:3px 4px 0 0; }
+svg[data-placing] [data-surface]:hover > [data-part=wall],
+svg[data-placing]:not([data-placing=wrap]) [data-surface]:hover > [data-part=roof] {
+  stroke:#3153b6; stroke-width:2; vector-effect:non-scaling-stroke; cursor:crosshair;
+}

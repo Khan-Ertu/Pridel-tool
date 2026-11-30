@@ -1,6 +1,9 @@
 export function downloadSvg(layers: SVGGElement[], composition: SVGGElement[], filename: string, background?: string) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  const boxes = composition.filter(layer => layer.querySelector("[data-house], use")).map(layer => layer.getBBox());
+  // A clipped decal can extend far beyond its wall in the SVG geometry bounds.
+  const boxes = composition.flatMap(layer => layer.id === "houses"
+    ? Array.from(layer.querySelectorAll<SVGPolygonElement>("polygon[data-part]"), face => face.getBBox())
+    : layer.querySelector("use") ? [layer.getBBox()] : []);
   const left = boxes.length ? Math.min(...boxes.map(b => b.x)) : 0;
   const top = boxes.length ? Math.min(...boxes.map(b => b.y)) : 0;
   const width = Math.max(left, ...boxes.map(b => b.x + b.width)) - left + 80;

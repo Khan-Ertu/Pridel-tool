@@ -1,0 +1,133 @@
+import { useId, useState } from "react";
+import {
+  artTransform, chartToScreen, coordinates, svgMatrix, type Artwork, type Graphic,
+  type MappingMode, type Surface
+} from "../lib/surfaceGraphics";
+
+export const modes: Record<MappingMode, string> = { decal: "Наклейка", wrap: "Огибание угла", anamorphic: "Анаморфоза" };
+export type Grip = "move" | "scale" | "rotate";
+export type StartGrip = (e: React.PointerEvent, graphic: Graphic, chart: DOMMatrix, grip: Grip) => void;
+type Point = { x: number; y: number };
+
+function warped(x: number, y: number, t: number): Point {
+  const w = 1 + 2 * t * y;
+  return { x: x * (1 - t * t) / w, y: (y + t / 2) / w };
+}
+
+// SVG has affine transforms. Tessellate a projective trapezoid into vector triangles.
+function warpedTiles(g: Graphic) {
+  const tiles: React.ReactNode[] = [];
+  const slices = 12;
+  for (let i = 0; i < slices; i++) {
+    const y = i / slices - .5, next = (i + 1) / slices - .5;
+    const corners = [{ x: -.5, y }, { x: .5, y }, { x: .5, y: next }, { x: -.5, y: next }];
+    for (const indices of [[0, 1, 2], [0, 2, 3]]) {
+      const tri = indices.map(k => corners[k]);
+      const frame = ([o, a, b]: Point[]) => new DOMMatrix([a.x - o.x, a.y - o.y, b.x - o.x, b.y - o.y, o.x, o.y]);
+      const dst = tri.map(p => warped(p.x, p.y, g.taper));
+      const m = frame(dst).multiply(frame(tri).inverse());
+      const id = "tile-" + g.id + "-" + i + "-" + indices[1];
+      tiles.push(<g key={id} transform={svgMatrix(m)}>
+        <clipPath id={id}><polygon points={tri.map(p => p.x + "," + p.y).join(" ")} /></clipPath>
+        <use href={"#source-" + g.id} clipPath={"url(#" + id + ")"} />
+      </g>);
+    }
+  }
+  return tiles;
+}
+
+export function ArtworkDefs({ graphics }: { graphics: Graphic[] }) {
+  return <defs>{graphics.map(g => <g key={g.id}>
+    <image id={"source-" + g.id} x={-.5} y={-.5} width={1} height={1} href={g.art.src} preserveAspectRatio="none" />
+    <g id={"print-" + g.id}>{g.taper ? warpedTiles(g) : <use href={"#source-" + g.id} />}</g>
+  </g>)}</defs>;
+}
+
+export function SurfacePrint({ face, graphics, start }: { face: Surface; graphics: Graphic[]; start?: StartGrip }) {
+  const faceClip = useId();
+  const targets = graphics.flatMap(g => {
+    const index = g.bindings.findIndex(b => b.face === face.key);
+    return index < 0 ? [] : [{ g, binding: g.bindings[index], index }];
+  });
+  if (!targets.length) return null;
+  return <g clipPath={"url(#" + faceClip + ")"}>
+    <clipPath id={faceClip}><polygon points={face.vertices.map(p => p.x + "," + p.y).join(" ")} /></clipPath>
+    {targets.map(({ g, binding, index }) => {
+      const id = "print-clip-" + g.id + "-" + index;
+      const chart = chartToScreen(face, binding);
+      return <g key={g.id} data-graphic={g.id} clipPath={binding.region ? "url(#" + id + ")" : undefined}
+        pointerEvents={start ? "visiblePainted" : "none"}
+        onPointerDown={start ? e => start(e, g, chart, "move") : undefined}>
+        {binding.region && <clipPath id={id}>
+          <path d={binding.region} clipRule="evenodd" transform={svgMatrix(new DOMMatrix(face.screen))} />
+        </clipPath>}
+        <use href={"#print-" + g.id} transform={svgMatrix(chart.multiply(artTransform(g)))} />
+      </g>;
+    })}</g>;
+}
+
+export function GraphicGizmo({ graphic: g, face, start }: { graphic: Graphic; face: Surface; start: StartGrip }) {
+  const binding = g.bindings.find(b => b.face === face.key)!;
+  const chart = chartToScreen(face, binding), m = chart.multiply(artTransform(g));
+  const frame = [[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]].map(([x, y]) => coordinates(m, warped(x, y, g.taper)));
+  const center = coordinates(chart, { x: g.x, y: g.y });
+  const top = coordinates(m, { x: 0, y: -.5 });
+  const length = Math.hypot(top.x - center.x, top.y - center.y) || 1;
+  const turn = { x: top.x + 18 * (top.x - center.x) / length, y: top.y + 18 * (top.y - center.y) / length };
+  const grips: [Grip, Point, string][] = [["move", center, "Переместить"], ["scale", frame[2], "Масштабировать"], ["rotate", turn, "Вращать"]];
+  return <g data-gizmo="" stroke="#3153b6" fill="white">
+    <polygon points={frame.map(p => p.x + "," + p.y).join(" ")} fill="none" strokeDasharray="5 3" pointerEvents="none" />
+    <path d={`M${top.x},${top.y}L${turn.x},${turn.y}`} pointerEvents="none" />
+    {grips.map(([kind, p, label]) => <circle key={kind} data-grip={kind} cx={p.x} cy={p.y} r={6}
+      style={{ cursor: kind === "scale" ? "nwse-resize" : kind === "rotate" ? "grab" : "move" }}
+      onPointerDown={e => start(e, g, chart, kind)}><title>{label}</title></circle>)}
+  </g>;
+}
+
+export function GraphicPanel({ mode, setMode, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+  hasHouses: boolean;
+  mode: MappingMode; setMode: (m: MappingMode) => void; pending: Artwork | null; choose: (art: Artwork | null) => void;
+  upload: (file: File) => void; error: string; graphics: Graphic[]; selected?: Graphic; select: (id: string) => void;
+  edit: (patch: Partial<Graphic>) => void; remove: () => void; restore: () => void; undoStart: () => void;
+}) {
+  const [text, setText] = useState("");
+  function useText() {
+    const content = text.trim(); if (!content) return;
+    const ctx = document.createElement("canvas").getContext("2d")!;
+    ctx.font = "bold 100px Arial";
+    const width = Math.ceil(ctx.measureText(content).width) + 16;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 " + width + " 132");
+    const label = document.createElementNS(svg.namespaceURI, "text");
+    label.setAttribute("x", "8"); label.setAttribute("y", "100"); label.setAttribute("fill", "#191b1a");
+    label.setAttribute("font-family", "Arial,sans-serif"); label.setAttribute("font-size", "100"); label.setAttribute("font-weight", "bold");
+    label.textContent = content; svg.append(label);
+    choose({ name: content, aspect: width / 132, src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(svg)) });
+  }
+  return <section className="flow-controls surface-panel"><h4>Графика на зданиях</h4>
+    <label>Проекция для размещения<select value={mode} onChange={e => setMode(e.target.value as MappingMode)}>
+      {Object.entries(modes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label>
+    <label>Загрузить SVG<input type="file" accept=".svg,image/svg+xml" onChange={e => {
+      const file = e.target.files?.[0]; e.target.value = ""; if (file) upload(file);
+    }} /></label>
+    <form onSubmit={e => { e.preventDefault(); useText() }}><input aria-label="Надпись" placeholder="Введите надпись" value={text} onChange={e => setText(e.target.value)} />
+      <button disabled={!text.trim()}>Разместить текст</button></form>
+    <p role="status">{!hasHouses ? "Добавьте здание инструментом «Дом», затем разместите графику." : pending ? "Выберите " + (mode === "wrap" ? "стену" : "стену или крышу") + " для «" + pending.name + "»." :
+      "Перетащите SVG на здание или выберите файл."}</p>
+    {pending && <button onClick={() => choose(null)}>Отменить размещение</button>}
+    {error && <p role="alert">{error}</p>}
+    {!!graphics.length && <label>Размещённая графика<select value={selected?.id ?? ""} onChange={e => select(e.target.value)}>
+      <option value="" disabled>Выберите объект</option>
+      {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {modes[g.mode]}</option>)}</select></label>}
+    {selected && !pending && <fieldset><legend>{modes[selected.mode]}</legend>
+      <p>Тяните центр для перемещения, угол для масштаба и верхнюю ручку для поворота.</p>
+      {([["width", "Ширина", 1, Math.max(1000, selected.width), 1], ["rotation", "Поворот, °", -180, 180, 1],
+      ["taper", "Перспективное сужение", -.85, .85, .01]] as const).map(([key, label, min, max, step]) =>
+        <label className="flow-range" key={key}>{label}<output>{Number(selected[key].toFixed(2))}</output>
+          <input type="range" min={min} max={max} step={step} value={selected[key]} onPointerDown={undoStart}
+            onKeyDown={e => { if (!e.repeat) undoStart() }} onChange={e => edit({ [key]: Number(e.target.value) })} /></label>)}
+      {selected.mode === "anamorphic" && <button onClick={restore}>Вернуться к ракурсу проекции</button>}
+      <button onClick={() => choose(selected.art)}>Разместить ещё</button><button onClick={remove}>Удалить графику</button>
+    </fieldset>}
+  </section>;
+}

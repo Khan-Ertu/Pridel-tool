@@ -1,3 +1,5 @@
+import { surfaceMesh, placeGraphic, readGraphics, importArtwork, type Artwork, type Graphic, type MappingMode, type Surface } from "./lib/surfaceGraphics";
+import { ArtworkDefs, SurfacePrint, GraphicGizmo, GraphicPanel, type StartGrip, type Grip } from "./components/SurfaceGraphics";
 import { depthFace, foregroundPath } from "./lib/occlusion";
 import { HexColorInput } from "./components/HexColorInput";
 import { InspectorSection, StudioHeader } from "./components/StudioHeader";
@@ -179,7 +181,14 @@ export default function App() {
   const [bgX, setBgX] = useState(0);
   const [bgY, setBgY] = useState(0);
 
-  const [tool, setTool] = useState<"district" | "brush" | "select" | "area" | "eraser" | "flowBrush" | "flowPoints">("district");
+  const [tool, setTool] = useState<"district" | "brush" | "select" | "area" | "eraser" | "flowBrush" | "flowPoints" | "graphics">("district");
+  const [graphics,setGraphics] = useState<Graphic[]>([]);
+  const [mappingMode,setMappingMode] = useState<MappingMode>("decal");
+  const [pendingArt,setPendingArt] = useState<Artwork|null>(null);
+  const [graphicId,setGraphicId] = useState("");
+  const [graphicError,setGraphicError] = useState("");
+  const selectedGraphic = graphics.find(g=>g.id===graphicId);
+  const graphicDrag = useRef<{graphic:Graphic; inverse:DOMMatrix; start:DOMPoint; grip:Grip} | null>(null);
   const [cleanView, setCleanView] = useState(false);
   const [traceMode, setTraceMode] = useState(false);
   const [trace, setTrace] = useState(emptyTrace);
@@ -198,7 +207,7 @@ export default function App() {
   useEffect(() => { finishStroke(); setWidthPoint(null); setEditWidth(false); }, [tool]);
   const [areaMode, setAreaMode] = useState<"add" | "subtract">("add");
 
-  const [history, setHistory] = useState<{districts: District[], tiles: Set<string>; flow: Flow}[]>([]);
+  const [history, setHistory] = useState<{districts: District[], tiles: Set<string>; flow: Flow; graphics: Graphic[]}[]>([]);
 
   const svgRef = useRef<SVGSVGElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -218,9 +227,9 @@ export default function App() {
   const pushHistory = useCallback(() => {
     setHistory(prev => [...prev.slice(-9), { 
       districts: JSON.parse(JSON.stringify(districts)),
-      tiles: new Set(floorTiles), flow
+      tiles: new Set(floorTiles), flow, graphics
     }]);
-  }, [districts, floorTiles, flow]);
+  }, [districts, floorTiles, flow, graphics]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -229,7 +238,7 @@ export default function App() {
         e.preventDefault();
         if (history.length > 0) {
           const prev = history[history.length - 1];
-          setDistricts(prev.districts); setFloorTiles(prev.tiles); setFlow(prev.flow); finishStroke();
+          setDistricts(prev.districts); setFloorTiles(prev.tiles); setFlow(prev.flow); setGraphics(prev.graphics); finishStroke();
           setHistory(prevHistory => prevHistory.slice(0, -1));
         }
       }
@@ -306,33 +315,76 @@ export default function App() {
   const houseShapes = useMemo(() => {
     return buildings.map(({ district, polygon: footprint, pieceIdx }) => {
       const polygon = footprint.map(([x,y]): [number, number] => [x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0)]);
-      const atHeight = (z: number) => polygon.map(([x, y]) => project(x,y,z,angle,tilt));
-      const bottom = atHeight(0);
-      const top = atHeight(district.height);
-      const walls = getVisibleEdges(polygon, angle, tilt).map(i => {
-        const j = (i + 1) % polygon.length;
-        return [bottom[i], bottom[j], top[j], top[i]];
-      });
       const [cx, cy] = findInsidePoint(polygon);
-      const pitched = district.roofStyle === "pitched" && tilt > 0.55 && isConvex(polygon);
-      const apex = project(cx,cy,district.height+ROOF_HEIGHT,angle,tilt);
-      const roof = pitched ? top.map((point, i) => [point, top[(i + 1) % top.length], apex]) : [top];
-
-      // Union in screen space so a concave footprint retains its visible recesses.
-      const faces = [...walls, ...roof].map(face =>
-        face.map(({ x, y }): [number, number] => [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000]));
+      const key = district.id + "-" + pieceIdx;
+      const rise = district.roofStyle === "pitched" && isConvex(polygon) ? ROOF_HEIGHT : 0;
+      const surfaces = surfaceMesh(key, polygon, district.height, [cx,cy], rise, getVisibleEdges(polygon,angle,tilt), angle, tilt);
+      const visible = surfaces.filter(face=>face.visible);
+      const faces = visible.map(face=>face.vertices.map(({x,y}):[number,number]=>[Math.round(x*1000)/1000,Math.round(y*1000)/1000]));
       const polygons = faces.map(ring => [ring]);
       const silhouette = PC.union(...polygons) as PCMulti;
       const path = silhouette.flatMap(poly => poly.map(ring => "M" + ring.join("L") + "Z")).join(" ");
       return {
-        district, key: district.id + "-" + pieceIdx, path, depthFaces: [...walls,...roof].map(depthFace),
-        faces: faces.map((ring, i) => ({ part: i < walls.length ? "wall" : "roof", points: ring.join(" ") })),
+        district, key, path, surfaces, visible, depthFaces: visible.map(face=>depthFace(face.vertices)),
         depth: getDepth(cx, cy, 0, angle),
       };
     }).sort((a, b) => a.depth - b.depth);
   }, [buildings, angle, tilt]);
 
   const housesRef = useRef<SVGGElement>(null);
+  const sceneSurfaces = useMemo(()=>houseShapes.flatMap(h=>h.surfaces),[houseShapes]);
+  const anchorFace = selectedGraphic && sceneSurfaces.find(f=>f.visible && f.key===selectedGraphic.anchor);
+  function chooseArt(art:Artwork|null) {
+    setGraphicError(""); setPendingArt(art);
+  }
+  function place(art:Artwork, face:Surface, at:Point) {
+    try {
+      const graphic=placeGraphic(art,mappingMode,face,at,sceneSurfaces,{angle,tilt});
+      pushHistory(); setGraphics(prev=>[...prev,graphic]); setGraphicId(graphic.id); chooseArt(null);
+    } catch(error) { setGraphicError(error instanceof Error ? error.message : "Не удалось разместить графику."); }
+  }
+  async function uploadArt(file:File, face?:Surface, at?:Point) {
+    try {
+      const art=await importArtwork(file);
+      chooseArt(art);
+      if(face && at) place(art,face,at);
+    } catch { setGraphicError("Не удалось прочитать SVG. Проверьте файл и попробуйте ещё раз."); }
+  }
+  function scenePoint(clientX:number,clientY:number) {
+    return new DOMPoint(clientX,clientY).matrixTransform(housesRef.current!.getScreenCTM()!.inverse());
+  }
+  function surfaceAt(point:Point) {
+    // A file can be dropped while house pointer events are disabled for the brush.
+    for (let i=sceneSurfaces.length-1;i>=0;i--) {
+      const face=sceneSurfaces[i];
+      if (face.visible && isPointInPolygon(point.x,point.y,face.vertices.map(p=>[p.x,p.y]))) return face;
+    }
+  }
+  const startGrip:StartGrip = (e,graphic,chart,grip)=>{
+    if(e.button!==0) return;
+    const ctm=housesRef.current?.getScreenCTM();
+    if(!ctm) return;
+    const inverse=DOMMatrix.fromMatrix(ctm).multiply(chart).inverse();
+    if(!Number.isFinite(inverse.a)) return;
+    e.stopPropagation(); e.preventDefault(); setGraphicId(graphic.id); pushHistory();
+    graphicDrag.current={graphic,inverse,start:new DOMPoint(e.clientX,e.clientY).matrixTransform(inverse),grip};
+    svgRef.current?.setPointerCapture(e.pointerId);
+  };
+  function dragGraphic(e:React.PointerEvent) {
+    const drag=graphicDrag.current!;
+    const {graphic:g,start,inverse,grip}=drag;
+    const at=new DOMPoint(e.clientX,e.clientY).matrixTransform(inverse);
+    let patch: Partial<Graphic>;
+    if(grip==="move") patch={x:g.x+at.x-start.x,y:g.y+at.y-start.y};
+    else if(grip==="scale") {
+      const ratio=Math.hypot(at.x-g.x,at.y-g.y)/Math.max(.001,Math.hypot(start.x-g.x,start.y-g.y));
+      patch={width:Math.min(3000,Math.max(1,g.width*ratio))};
+    } else {
+      const delta=Math.atan2(at.y-g.y,at.x-g.x)-Math.atan2(start.y-g.y,start.x-g.x);
+      patch={rotation:((g.rotation+delta*180/Math.PI+540)%360)-180};
+    }
+    setGraphics(prev=>prev.map(item=>item.id===g.id?{...item,...patch}:item));
+  }
   const flowRef = useRef<SVGGElement>(null);
   // Route on the plan. A facade may cover a street on screen without occupying it on the ground.
   const lowestAltitude = Math.max(0, flow.altitude - flow.lift - flow.thickness);
@@ -451,6 +503,11 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
       return;
     }
     if (e.button === 0) {
+      if(tool==="graphics") {
+        const face=sceneSurfaces.find(f=>f.key===(e.target as Element).closest("[data-surface]")?.getAttribute("data-surface"));
+        if(pendingArt && face) place(pendingArt,face,scenePoint(e.clientX,e.clientY));
+        return;
+      }
       const gridPt = getGridCoords(e, flowTool ? flow.altitude : 0);
       if (flowTool) {
         const viewPt = project(gridPt.x, gridPt.y, flow.altitude, angle, tilt);
@@ -504,6 +561,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
+    if (graphicDrag.current) { dragGraphic(e); return; }
     if (isRotating) {
       const r = rotateStartRef.current;
       const dx = e.clientX - r.x;
@@ -530,7 +588,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
 
   const handlePointerUp = (e: React.PointerEvent) => {
     if (e.button === 0) {
-      moveHouse.current = null;
+      graphicDrag.current = null; moveHouse.current = null;
       if (brushStroke.current) finishStroke();
     }
     if (e.button === 1 || e.button === 0) {
@@ -631,7 +689,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
   };
 
   const saveProject = () => {
-    const data = { cleanView, trace, traceMode, flow, angle, tilt, camera, districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
+    const data = { graphics, cleanView, trace, traceMode, flow, angle, tilt, camera, districts, houseColors, showOutline, roadWidth, heightVariation, tiles: Array.from(floorTiles) };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a"); link.href = url; link.download = "pridel-city.json"; link.click(); URL.revokeObjectURL(url);
@@ -645,6 +703,8 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         const data = JSON.parse(event.target?.result as string);
         const restoredFlow = readFlow(data.flow);
         const restoredTrace = readTrace(data.trace);
+        const restoredGraphics=readGraphics(data.graphics);
+        setGraphics(restoredGraphics);setGraphicId(restoredGraphics[restoredGraphics.length-1]?.id??"");chooseArt(null);
         setCleanView(data.cleanView === true); setTrace(restoredTrace); setTraceMode(data.traceMode === true);
         pushHistory();
         finishStroke();
@@ -683,9 +743,14 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         <StudioHeader trace={false} switchMode={()=>{ finishStroke(); setTraceMode(true); }}/>
         <section className="tool-section"><h4>Инструменты</h4><div className="tool-grid">
           {([["district","Дом"],["brush","Кисть домов"],["select","Выбор"],["eraser","Ластик"],
-            ["flowBrush","Кисть иконок"],["flowPoints","Поток по точкам"],["area","Поле"]] as const).map(([key,label])=>
+            ["flowBrush","Кисть иконок"],["flowPoints","Поток по точкам"],["area","Поле"],["graphics","Графика на зданиях"]] as const).map(([key,label])=>
               <button key={key} aria-pressed={tool===key} onClick={()=>setTool(key)}>{label}</button>)}
         </div></section>
+        {tool==="graphics" && <GraphicPanel hasHouses={!!houseShapes.length} mode={mappingMode} setMode={setMappingMode} pending={pendingArt} choose={chooseArt}
+          upload={uploadArt} error={graphicError} graphics={graphics} selected={selectedGraphic} undoStart={pushHistory}
+          select={id=>{chooseArt(null);setGraphicId(id)}} edit={patch=>setGraphics(prev=>prev.map(g=>g.id===graphicId?{...g,...patch}:g))}
+          remove={()=>{pushHistory();setGraphics(prev=>prev.filter(g=>g.id!==graphicId));setGraphicId("")}}
+          restore={()=>{if(selectedGraphic){setAngle(selectedGraphic.view.angle);setTilt(selectedGraphic.view.tilt)}}} />}
         <section className="flow-controls" aria-label="Параметры атомов">
           <h4>Атомы потока</h4>
           <label className="flow-range">Размер всех иконок <output>{(flow.size/14).toFixed(2)}×</output>
@@ -867,13 +932,22 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         <svg
           className={cleanView ? "composition-view" : undefined}
           ref={svgRef}
+          data-placing={tool==="graphics" && pendingArt ? mappingMode : undefined}
           viewBox="-500 -500 1000 1000"
           style={{ width: "100%", height: "100%", userSelect: "none", touchAction: "none" }}
           onPointerDown={(e) => handlePointerDown(e)}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerLeave={e => { if (!e.currentTarget.hasPointerCapture(e.pointerId)) handlePointerUp(e); }}
-          onPointerCancel={() => { moveHouse.current = null; brushStroke.current = null; setIsPainting(false); }}
+          onDragOver={e=>{if(e.dataTransfer.types.includes("Files"))e.preventDefault()}}
+          onDrop={e=>{
+            e.preventDefault();
+            const file=e.dataTransfer.files[0]; if(!file) return;
+            setTool("graphics");
+            const at=scenePoint(e.clientX,e.clientY);
+            void uploadArt(file,surfaceAt(at),at);
+          }}
+          onPointerCancel={() => { graphicDrag.current=null; moveHouse.current = null; brushStroke.current = null; setIsPainting(false); }}
           onContextMenu={(e) => e.preventDefault()}
         >
           <defs>
@@ -957,7 +1031,8 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
             })()}
 
             <g ref={housesRef} id="houses">
-            {houseShapes.map(({ district, key, faces, path }) => {
+            <ArtworkDefs graphics={graphics}/>
+            {houseShapes.map(({ district, key, visible, path }) => {
               const fill = houseColor(district, houseColors);
               return (
                 <g key={key} data-house={district.id} fill={fill}
@@ -974,9 +1049,10 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                     if (tool === "eraser") handleDeleteDistrict(event, district.id);
                     if (tool === "select") setSelectedId(district.id);
                   }}>
-                  {faces.map(({ part, points }, i) => (
-                    <polygon key={i} data-part={part} points={points} fill={fill} stroke="none" shapeRendering="crispEdges" />
-                  ))}
+                  {visible.map(face=><g key={face.key} data-surface={face.key}>
+                    <polygon data-part={face.part} points={face.vertices.map(p=>p.x+","+p.y).join(" ")} fill={fill} stroke="none" shapeRendering="crispEdges" />
+                    <SurfacePrint face={face} graphics={graphics} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/>
+                  </g>)}
                   {showOutline && <path data-part="outline" d={path} fill="none" stroke="#1A1A1A"
                     strokeWidth={1.5} strokeLinejoin="round" pointerEvents="none" />}
                   {tool === "select" && selectedId === district.id &&
@@ -998,12 +1074,14 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                 <g mask={occlusion.length ? "url(#street-cover-"+i+")" : undefined}><use href={"#atom-" + icon.id}
                 transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} /></g></g>)}
             </g>
+            {tool==="graphics" && selectedGraphic && !pendingArt && anchorFace &&
+              <GraphicGizmo graphic={selectedGraphic} face={anchorFace} start={startGrip} />}
             <g className="ui-no-export">
               {editWidth && selectedWidthPoint && <circle cx={selectedWidthPoint.x} cy={selectedWidthPoint.y} r={5} fill="white" stroke="#38734e" pointerEvents="none"/>}
               {tool === "flowPoints" && projectedStrokes.find(s => s.id === activeStroke)?.points.map((p, i) => {
                 return <circle key={i} cx={p.x} cy={p.y} r={4} fill="white" stroke="#38734e" pointerEvents="none" />;
               })}
-              {!flowTool && districts.map((d) => {
+              {!flowTool && tool!=="graphics" && districts.map((d) => {
                 const proj = project(d.x, d.y, 0, angle, tilt);
                 return (
                   <g
