@@ -84,8 +84,9 @@ export function GraphicGizmo({ graphic: g, face, start }: { graphic: Graphic; fa
   </g>;
 }
 
-export function GraphicPanel({ mode, setMode, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+export function GraphicPanel({ mode, setMode, cityScope, setCityScope, applyCity, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
   hasHouses: boolean;
+  cityScope: boolean; setCityScope: (city: boolean) => void; applyCity: (art: Artwork, replace?: Graphic) => void;
   mode: MappingMode; setMode: (m: MappingMode) => void; pending: Artwork | null; choose: (art: Artwork | null) => void;
   upload: (file: File) => void; error: string; graphics: Graphic[]; selected?: Graphic; select: (id: string) => void;
   edit: (patch: Partial<Graphic>) => void; remove: () => void; restore: () => void; undoStart: () => void;
@@ -107,26 +108,30 @@ export function GraphicPanel({ mode, setMode, pending, choose, upload, error, gr
   return <section className="flow-controls surface-panel"><h4>Графика на зданиях</h4>
     <label>Проекция для размещения<select value={mode} onChange={e => setMode(e.target.value as MappingMode)}>
       {Object.entries(modes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label>
+    {mode === "decal" && <label>Область наклейки<select value={cityScope ? "city" : "house"} onChange={e=>setCityScope(e.target.value==="city")}>
+      <option value="house">Один дом</option><option value="city">Весь город</option></select></label>}
     <label>Загрузить SVG<input type="file" accept=".svg,image/svg+xml" onChange={e => {
       const file = e.target.files?.[0]; e.target.value = ""; if (file) upload(file);
     }} /></label>
     <form onSubmit={e => { e.preventDefault(); useText() }}><input aria-label="Надпись" placeholder="Введите надпись" value={text} onChange={e => setText(e.target.value)} />
       <button disabled={!text.trim()}>Разместить текст</button></form>
-    <p role="status">{!hasHouses ? "Добавьте здание инструментом «Дом», затем разместите графику." : pending ? "Выберите " + (mode === "wrap" ? "стену" : "стену или крышу") + " для «" + pending.name + "»." :
+    <p role="status">{!hasHouses ? "Добавьте здание инструментом «Дом», затем разместите графику." : pending && mode==="decal" && cityScope ? "Выберите ракурс города для общей проекции." : pending ? "Выберите " + (mode === "wrap" ? "стену" : "стену или крышу") + " для «" + pending.name + "»." :
       "Перетащите SVG на здание или выберите файл."}</p>
+    {pending && mode==="decal" && cityScope && <button disabled={!hasHouses} onClick={()=>applyCity(pending)}>Спроецировать на весь город</button>}
     {pending && <button onClick={() => choose(null)}>Отменить размещение</button>}
     {error && <p role="alert">{error}</p>}
     {!!graphics.length && <label>Размещённая графика<select value={selected?.id ?? ""} onChange={e => select(e.target.value)}>
       <option value="" disabled>Выберите объект</option>
-      {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {modes[g.mode]}</option>)}</select></label>}
-    {selected && !pending && <fieldset><legend>{modes[selected.mode]}</legend>
+      {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {g.scope==="city" ? "Весь город" : modes[g.mode]}</option>)}</select></label>}
+    {selected && !pending && <fieldset><legend>{selected.scope==="city" ? "Наклейка на весь город" : modes[selected.mode]}</legend>
       <p>Тяните центр для перемещения, угол для масштаба и верхнюю ручку для поворота.</p>
       {([["width", "Ширина", 1, Math.max(1000, selected.width), 1], ["rotation", "Поворот, °", -180, 180, 1],
       ["taper", "Перспективное сужение", -.85, .85, .01]] as const).map(([key, label, min, max, step]) =>
         <label className="flow-range" key={key}>{label}<output>{Number(selected[key].toFixed(2))}</output>
           <input type="range" min={min} max={max} step={step} value={selected[key]} onPointerDown={undoStart}
             onKeyDown={e => { if (!e.repeat) undoStart() }} onChange={e => edit({ [key]: Number(e.target.value) })} /></label>)}
-      {selected.mode === "anamorphic" && <button onClick={restore}>Вернуться к ракурсу проекции</button>}
+      {selected.mode==="decal" && !selected.scope && <button disabled={!hasHouses} onClick={()=>applyCity(selected.art,selected)}>Спроецировать на весь город</button>}
+      {(selected.mode === "anamorphic" || selected.scope==="city") && <button onClick={restore}>Вернуться к ракурсу проекции</button>}
       <button onClick={() => choose(selected.art)}>Разместить ещё</button><button onClick={remove}>Удалить графику</button>
     </fieldset>}
   </section>;

@@ -101,6 +101,9 @@ html, body, #root {
 .hex-control input[type=text] { width:76px; height:29px; border:1px solid var(--rule); border-radius:4px; background:white; padding:4px; font:12px/1.2 monospace; }
 .house-swatch .hex-control { padding-right:10px; }
 .flow-range output { float:right; font-variant-numeric:tabular-nums; }
+.house-count { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:8px 0 12px; }
+.house-count input { width:7em; padding:6px 8px; border:1px solid var(--rule); border-radius:5px; font:inherit; }
+.house-count input[aria-invalid=true] { border-color:#92321f; }
 .flow-range:has(input:disabled) { opacity:.5; }
 .surface-panel select, .surface-panel input[type=file] { display:block; width:100%; margin-top:4px; }
 .surface-panel form { display:flex; gap:5px; }

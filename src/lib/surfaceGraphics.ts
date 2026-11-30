@@ -13,6 +13,7 @@ export interface Surface {
 }
 interface Binding { face: string; chart: Matrix; region?: string }
 export interface Graphic {
+  scope?: "city";
   id: string; art: Artwork; mode: MappingMode; anchor: string; bindings: Binding[];
   x: number; y: number; width: number; rotation: number; taper: number;
   view: { angle: number; tilt: number };
@@ -89,7 +90,7 @@ function joinEdge(a: Point, b: Point, targetA: Point, targetB: Point) {
 // Only the placement face is serialized for decals. Rebuild its connected net
 // from the current mesh so saved decals and newly placed decals behave alike.
 export function resolveDecal(graphic: Graphic, scene: Surface[]): Graphic {
-  if (graphic.mode !== "decal") return graphic;
+  if (graphic.mode !== "decal" || graphic.scope === "city") return graphic;
   const anchor = scene.find(face => face.key === graphic.anchor);
   const saved = graphic.bindings.find(b => b.face === graphic.anchor);
   if (!anchor || !saved) return graphic;
@@ -146,6 +147,22 @@ function visibleBindings(scene: Surface[]): Binding[] {
   return result;
 }
 
+export function projectCityDecal(art: Artwork, scene: Surface[], view: Graphic["view"]): Graphic {
+  const bindings = visibleBindings(scene);
+  if (!bindings.length) throw Error("Добавьте дом для проекции.");
+  const bounds = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
+  for (const face of scene) {
+    if (!face.visible) continue;
+    for (const p of face.vertices) {
+      bounds.left = Math.min(bounds.left, p.x); bounds.right = Math.max(bounds.right, p.x);
+      bounds.top = Math.min(bounds.top, p.y); bounds.bottom = Math.max(bounds.bottom, p.y);
+    }
+  }
+  return { id: crypto.randomUUID(), mode: "decal", scope: "city", art, view, bindings, anchor: bindings[0].face,
+    x: (bounds.left + bounds.right)/2, y: (bounds.top + bounds.bottom)/2,
+    width: Math.max(bounds.right - bounds.left, (bounds.bottom - bounds.top)*art.aspect), rotation: 0, taper: 0 };
+}
+
 export function placeGraphic(art: Artwork, mode: MappingMode, face: Surface, at: Point,
   scene: Surface[], view: Graphic["view"]): Graphic {
   if (mode === "wrap" && face.part !== "wall") throw Error("Для огибания угла выберите стену.");
@@ -195,7 +212,8 @@ export function readGraphics(value: unknown): Graphic[] {
   if (value === undefined) return [];
   const validMatrix = (m: unknown): m is Matrix => Array.isArray(m) && m.length === 6 && m.every(Number.isFinite) && Math.abs(area(m as Matrix)) > 1e-9;
   if (!Array.isArray(value) || !value.every((g: Graphic) => g && typeof g.id === "string" && /^[\w-]+$/.test(g.id) &&
-    ["decal", "wrap", "anamorphic"].includes(g.mode) && g.art?.src?.startsWith("data:image/svg+xml;charset=utf-8,") &&
+    ["decal", "wrap", "anamorphic"].includes(g.mode) && (g.scope === undefined || (g.scope === "city" && g.mode === "decal")) &&
+    g.art?.src?.startsWith("data:image/svg+xml;charset=utf-8,") &&
     typeof g.art.name === "string" && Number.isFinite(g.art.aspect) && g.art.aspect > 0 &&
     [g.x, g.y, g.width, g.rotation, g.taper, g.view?.angle, g.view?.tilt].every(Number.isFinite) && g.width > 0 && Math.abs(g.taper) <= .85 &&
     g.view.tilt >= .5 && g.view.tilt <= 5 && Array.isArray(g.bindings) && g.bindings.some(b => b.face === g.anchor) &&

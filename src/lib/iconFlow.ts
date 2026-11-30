@@ -122,7 +122,7 @@ function streamGuides(points: Stroke["points"], strength: number) {
 }
 
 export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packing = new IconPacking()) {
-  const atoms: { at: Point; icon: Icon; size: number; angle: number; adjustment: number; z: number; slope: number }[] = [];
+  const atoms: { id: string; at: Point; icon: Icon; size: number; angle: number; adjustment: number; z: number; slope: number }[] = [];
   if (!flow.icons.length || !flow.density) return atoms;
   const rng = makeRng(stroke.id);
   const heights = makeRng(stroke.id + "-height");
@@ -134,6 +134,7 @@ export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packi
   const step = Math.max(2, flow.size * .46 * 100 / flow.density);
   const phase = rng.between(0, Math.PI * 2);
   let travelled = 0;
+  let candidate = 0;
   const place = (p: Point, theta: number, width: number, along: number) => {
     const phaseAt = phase + along * 2 * Math.PI / flow.wavelength;
     const altitudePhase = phaseAt * .5;
@@ -144,6 +145,7 @@ export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packi
     const core = flow.wave * envelope * .24 * Math.sin(phaseAt * .5);
     const attempts = Math.max(1, Math.ceil(envelope / flow.size * (2 + flow.wave * (5*pulse - 1.7))));
     for (let k = 0; k < attempts; k++) {
+      const index = candidate++;
       const icon = rng.pick(flow.icons);
       const size = flow.size * icon.scale * (1 + rng.between(-.75, .75) * spread);
       const band = rng.next() < .7 ? 1 - .72 * flow.wave : 1;
@@ -157,7 +159,7 @@ export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[], packi
       const crossSection = Math.sqrt(Math.max(0, 1 - ((lateral-core) / (envelope*.7)) ** 2));
       const z = Math.max(0, centerZ + heights.between(-1,1) * flow.thickness * crossSection);
       if (!blocked(at, 0, obstacles) && packing.reserve(at, size, angle))
-        atoms.push({ at, icon, size, angle, adjustment, z, slope: z > 0 ? slope : 0 });
+        atoms.push({ id: stroke.id + ":" + index, at, icon, size, angle, adjustment, z, slope: z > 0 ? slope : 0 });
     }
   };
   if (anchors.length === 1) place(anchors[0], 0, anchors[0].width ?? 60, 0);
