@@ -4,6 +4,8 @@ export interface District {
   y: number;
   height: number;
   roofStyle: "flat" | "pitched";
+  depthScale?: number;
+  roofRise?: number;
   widthScale?: number;
   singleLot?: boolean;
   fillColor?: string;

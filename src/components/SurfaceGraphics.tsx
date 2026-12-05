@@ -1,3 +1,4 @@
+import { stickerNodes, movablePin, warped, triangles } from "../lib/stickerMesh";
 import polygonClipping from "polygon-clipping";
 import { useId, useState } from "react";
 import {
@@ -8,49 +9,52 @@ import {
 export const modes: Record<MappingMode, string> = { wrap: "Огибание плоскостей", anamorphic: "Анаморфоза" };
 export const stickerMode = (g:Graphic):MappingMode => g.mode==="decal" ? (g.scope==="city" ? "anamorphic" : "wrap") : g.mode;
 export const stickerCity = (g:Graphic) => g.scope==="city" || (!g.scope && g.mode==="anamorphic");
-export type Grip = "move" | "scale" | "rotate";
+export type Grip = "move" | "scale" | "rotate" | number;
 export type StartGrip = (e: React.PointerEvent, graphic: Graphic, chart: DOMMatrix, grip: Grip) => void;
 type Point = { x: number; y: number };
 
-function warped(x: number, y: number, t: number): Point {
-  const w = 1 + 2 * t * y;
-  return { x: x * (1 - t * t) / w, y: (y + t / 2) / w };
+function meshVertices(g:Graphic) {
+  return (g.pins??stickerNodes).map(p=>warped(p.x,p.y,g.taper));
 }
 
-// SVG has affine transforms. Tessellate a projective trapezoid into vector triangles.
-function warpedTiles(g: Graphic) {
-  const tiles: React.ReactNode[] = [];
-  const slices = 12;
-  for (let i = 0; i < slices; i++) {
-    const y = i / slices - .5, next = (i + 1) / slices - .5;
-    const corners = [{ x: -.5, y }, { x: .5, y }, { x: .5, y: next }, { x: -.5, y: next }];
-    for (const indices of [[0, 1, 2], [0, 2, 3]]) {
-      const tri = indices.map(k => corners[k]);
-      const frame = ([o, a, b]: Point[]) => new DOMMatrix([a.x - o.x, a.y - o.y, b.x - o.x, b.y - o.y, o.x, o.y]);
-      const dst = tri.map(p => warped(p.x, p.y, g.taper));
-      const m = frame(dst).multiply(frame(tri).inverse());
-      const id = "tile-" + g.id + "-" + i + "-" + indices[1];
-      tiles.push(<g key={id} transform={svgMatrix(m)}>
-        <clipPath id={id}><polygon points={tri.map(p => p.x + "," + p.y).join(" ")} /></clipPath>
-        <use href={"#source-" + g.id} clipPath={"url(#" + id + ")"} />
-      </g>);
-    }
-  }
-  return tiles;
+function warpedTiles(g:Graphic) {
+  const dst=meshVertices(g);
+  const frame=([o,a,b]:Point[])=>new DOMMatrix([a.x-o.x,a.y-o.y,b.x-o.x,b.y-o.y,o.x,o.y]);
+  return triangles.map((indices,i)=>{
+    const source=indices.map(k=>stickerNodes[k]);
+    const transform=frame(indices.map(k=>dst[k])).multiply(frame(source).inverse());
+    const id="tile-"+g.id+"-"+i;
+    return <g key={id} transform={svgMatrix(transform)}>
+      <clipPath id={id}><polygon points={source.map(p=>p.x+","+p.y).join(" ")}/></clipPath>
+      <use href={"#source-"+g.id} clipPath={"url(#"+id+")"}/>
+    </g>;
+  });
+}
+
+function MeshOverlay({graphic:g,chart,start}:{graphic:Graphic;chart:DOMMatrix;start:StartGrip}) {
+  const transform=chart.multiply(artTransform(g));
+  const points=meshVertices(g).map(p=>transform.transformPoint(p));
+  const lines=triangles.map(t=>"M"+t.map(i=>points[i].x+","+points[i].y).join("L")+"Z").join(" ");
+  return <g data-editor-only="" data-sticker-mesh={g.id}>
+    <path d={lines} fill="none" stroke="#3153b6" strokeWidth={1} vectorEffect="non-scaling-stroke" pointerEvents="none"/>
+    {points.map((p,i)=>movablePin(i) && <circle key={i} data-pin={i} cx={p.x} cy={p.y} r={4}
+      fill="white" stroke="#3153b6" style={{cursor:"move"}} onPointerDown={e=>start(e,g,chart,i)}>
+      <title>Тянуть узел сетки</title></circle>)}
+  </g>;
 }
 
 export function ArtworkDefs({ graphics }: { graphics: Graphic[] }) {
   return <defs>{graphics.map(g => <g key={g.id}>
     <image id={"source-" + g.id} x={-.5} y={-.5} width={1} height={1} href={g.art.src} preserveAspectRatio="none" />
-    <g id={"print-" + g.id}>{g.taper ? warpedTiles(g) : <use href={"#source-" + g.id} />}</g>
+    <g id={"print-" + g.id}>{g.taper || g.pins ? warpedTiles(g) : <use href={"#source-" + g.id} />}</g>
   </g>)}</defs>;
 }
 
-export function SurfacePrint({ face, graphics, start }: { face: Surface; graphics: Graphic[]; start?: StartGrip }) {
+export function SurfacePrint({ face, graphics, start, meshId }: { face: Surface; graphics: Graphic[]; meshId?:string; start?: StartGrip }) {
   const faceClip = useId();
   const targets = graphics.flatMap(g => {
     const index = g.bindings.findIndex(b => b.face === face.key);
-    return index < 0 ? [] : [{ g, binding: g.bindings[index], index }];
+    return index < 0 || (g.reach!==undefined && index>=g.reach) ? [] : [{ g, binding: g.bindings[index], index }];
   });
   if (!targets.length) return null;
   return <g clipPath={"url(#" + faceClip + ")"}>
@@ -59,7 +63,8 @@ export function SurfacePrint({ face, graphics, start }: { face: Surface; graphic
       const id = "print-clip-" + g.id + "-" + index;
       const chart = chartToScreen(face, binding);
       const transform=chart.multiply(artTransform(g));
-      const print=<use href={"#print-"+g.id} transform={svgMatrix(transform)}/>;
+      const print=<><use href={"#print-"+g.id} transform={svgMatrix(transform)}/>
+        {meshId===g.id && start && <MeshOverlay graphic={g} chart={chart} start={start}/>}</>;
       let groundPath:string|undefined;
       if (face.groundRings) {
         const quad=[[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]].map(([x,y]):[number,number]=>{
@@ -99,7 +104,8 @@ export function GraphicGizmo({ graphic: g, face, start }: { graphic: Graphic; fa
   </g>;
 }
 
-export function GraphicPanel({ mode, setMode, cityScope, setCityScope, includeGround, setIncludeGround, applyCity, reproject, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+export function GraphicPanel({ showMesh,setShowMesh,mode, setMode, cityScope, setCityScope, includeGround, setIncludeGround, applyCity, reproject, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+  showMesh:boolean; setShowMesh:(on:boolean)=>void;
   includeGround:boolean; setIncludeGround:(on:boolean)=>void; reproject:()=>void; hasHouses: boolean;
   cityScope: boolean; setCityScope: (city: boolean) => void; applyCity: (art: Artwork) => void;
   mode: MappingMode; setMode: (m: MappingMode) => void; pending: Artwork | null; choose: (art: Artwork | null) => void;
@@ -142,8 +148,17 @@ export function GraphicPanel({ mode, setMode, cityScope, setCityScope, includeGr
       <option value="" disabled>Выберите объект</option>
       {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {stickerCity(g) ? "Весь город" : "Один дом"} · {modes[stickerMode(g)]}</option>)}</select></label>}
     {selected && !pending && <fieldset><legend>{modes[stickerMode(selected)]}</legend>
-      <p>Тяните центр для перемещения, угол для масштаба и верхнюю ручку для поворота.</p>
-      {([["width", "Ширина", 1, Math.max(1000, selected.width), 1], ["rotation", "Поворот, °", -180, 180, 1],
+      {stickerMode(selected)==="wrap" && <label className="flow-range">Охват поверхностей
+        <output>{Math.min(selected.reach??Infinity,selected.bindings.length)} / {selected.bindings.length}</output>
+        <input type="range" min={1} max={selected.bindings.length} step={1} value={Math.min(selected.reach??Infinity,selected.bindings.length)}
+          onPointerDown={undoStart} onKeyDown={e=>{if(!e.repeat)undoStart()}}
+          onChange={e=>{const n=Number(e.target.value);edit({reach:n===selected.bindings.length?undefined:n})}}/>
+      </label>}
+      <label><input type="checkbox" checked={showMesh} onChange={e=>setShowMesh(e.target.checked)}/> Сетка деформации</label>
+      {showMesh && <p>Тяните внутренние узлы, чтобы изменить рисунок на поверхности.</p>}
+      {showMesh && selected.pins && <button onClick={()=>{undoStart();edit({pins:undefined})}}>Сбросить сетку</button>}
+      {!showMesh && <p>Тяните центр для перемещения, угол для масштаба и верхнюю ручку для поворота.</p>}
+      {([["width", "Ширина рисунка", 1, Math.max(1000, selected.width), 1], ["rotation", "Поворот, °", -180, 180, 1],
       ["taper", "Перспективное сужение", -.85, .85, .01]] as const).map(([key, label, min, max, step]) =>
         <label className="flow-range" key={key}>{label}<output>{Number(selected[key].toFixed(2))}</output>
           <input type="range" min={min} max={max} step={step} value={selected[key]} onPointerDown={undoStart}

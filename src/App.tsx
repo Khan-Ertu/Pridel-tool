@@ -1,8 +1,10 @@
+import { movePin, stickerNodes, unwarp } from "./lib/stickerMesh";
+import { layoutBuildings } from "./lib/buildingContacts";
 import { useDrawingExport } from "./components/ExportFormat";
 import { CityInkControls, cityVariantId } from "./components/CityInkControls";
 import { tintIcon } from "./lib/tracePalette";
 import { makeRng } from "./lib/rng";
-import { surfaceMesh, groundSurface, placeSticker, chartToScreen, readGraphics, importArtwork, resolveDecal, type Artwork, type Graphic, type MappingMode, type Surface } from "./lib/surfaceGraphics";
+import { surfaceMesh, groundSurface, artTransform, placeSticker, chartToScreen, readGraphics, importArtwork, resolveDecal, type Artwork, type Graphic, type MappingMode, type Surface } from "./lib/surfaceGraphics";
 import { ArtworkDefs, SurfacePrint, GraphicGizmo, GraphicPanel, stickerMode, stickerCity, type StartGrip, type Grip } from "./components/SurfaceGraphics";
 import { depthFace, foregroundPath } from "./lib/occlusion";
 import { HexColorInput } from "./components/HexColorInput";
@@ -109,21 +111,6 @@ function findInsidePoint(poly: [number, number][]): [number, number] {
   return [bestX, bestY];
 }
 
-function isConvex(poly: [number, number][]): boolean {
-  if (poly.length < 4) return true;
-  let sign = 0;
-  for (let i = 0; i < poly.length; i++) {
-    const a = poly[i];
-    const b = poly[(i + 1) % poly.length];
-    const c = poly[(i + 2) % poly.length];
-    const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-    if (Math.abs(cross) < 0.0001) continue;
-    if (sign === 0) sign = Math.sign(cross);
-    else if (Math.sign(cross) !== sign) return false;
-  }
-  return true;
-}
-
 function getVisibleEdges(poly: [number, number][], angle: number, tilt: number): number[] {
   if (poly.length < 3) return [];
   if (tilt <= 0.55) return [];
@@ -200,6 +187,7 @@ export default function App() {
   const iconGesture = useRef<{pointer: number; last: Point; recorded: boolean} | null>(null);
   const [mappingMode,setMappingMode] = useState<MappingMode>("wrap");
   const [pendingArt,setPendingArt] = useState<Artwork|null>(null);
+  const [showStickerMesh,setShowStickerMesh]=useState(false);
   const [graphicId,setGraphicId] = useState("");
   const [graphicError,setGraphicError] = useState("");
   const [backgroundColor,setBackgroundColor]=useState("#C8EAFF");
@@ -312,7 +300,7 @@ export default function App() {
     try { return Delaunay.from(points).voronoi(gridBounds as [number, number, number, number]); } catch { return null; }
   }, [districts, gridBounds]);
 
-  const buildings = useMemo(() => {
+  const lots = useMemo(() => {
     if (!voronoi) return [];
     const result: { district: District; polygon: [number, number][]; pieceIdx: number }[] = [];
     for (let i = 0; i < districts.length; i++) {
@@ -338,7 +326,6 @@ export default function App() {
         const lot = clippedPieces.find(poly=>isPointInPolygon(districts[i].x,districts[i].y,poly));
         clippedPieces = lot ? [lot] : [clippedPieces.reduce((a,b)=>polygonArea(a)>=polygonArea(b)?a:b)];
       }
-      const firstPiece=result.length;
       clippedPieces.forEach((rawPoly, pidx) => {
         if (rawPoly.length < 3 || polygonArea(rawPoly) < 0.3) return;
         const ccw = ensureCCW(rawPoly);
@@ -352,29 +339,41 @@ export default function App() {
         if (polygonArea(shrunk) < 0.15) return;
         result.push({district:districts[i],polygon:shrunk,pieceIdx:pidx});
       });
-      const scale=districts[i].widthScale ?? 1;
-      if (scale!==1 && result.length>firstPiece) {
-        // Scale all pieces about the middle of this building. Its position,
-        // height and neighbours' Voronoi cells stay independent of the width.
-        const pieces=result.slice(firstPiece);
-        let left=Infinity,right=-Infinity;
-        for (const piece of pieces) for (const [x] of piece.polygon) {
-          left=Math.min(left,x); right=Math.max(right,x);
-        }
-        const center=(left+right)/2;
-        for (const piece of pieces) piece.polygon=piece.polygon.map(([x,y])=>[center+(x-center)*scale,y]);
-      }
     }
     return result;
   }, [districts, voronoi, roadWidth, floorUnion]);
 
+  const {buildings,offsets:contactOffsets}=useMemo(()=>layoutBuildings(lots,districts),[lots,districts]);
+  function actualOffset(d:District) {
+    const shift=contactOffsets.get(d.id);
+    return {x:(d.offset?.x??0)+(shift?.x??0),y:(d.offset?.y??0)+(shift?.y??0)};
+  }
+  function changeFootprint(id:string,patch:Partial<District>) {
+    const requested=districts.map(d=>{
+      const settled=contactOffsets.has(d.id) ? {...d,offset:actualOffset(d)} : d;
+      return d.id===id ? {...settled,...patch} : settled;
+    });
+    const old=districts.find(d=>d.id===id);
+    const start=old && actualOffset(old);
+    const motion=patch.offset && start ? {x:patch.offset.x-start.x,y:patch.offset.y-start.y} : undefined;
+    const {offsets}=layoutBuildings(lots,requested,id,motion);
+    setDistricts(requested.map(d=>{
+      const delta=offsets.get(d.id);
+      return delta ? {...d,offset:{x:(d.offset?.x??0)+delta.x,y:(d.offset?.y??0)+delta.y}} : d;
+    }));
+  }
+  const meshesForView=useMemo(()=>{
+    const models=buildings.map(({district,polygon,pieceIdx})=>({
+      district,polygon,key:district.id+"-"+pieceIdx,peak:findInsidePoint(polygon),
+      rise:district.roofStyle==="pitched" ? district.roofRise??ROOF_HEIGHT : 0
+    }));
+    return (angle:number,tilt:number)=>models.map(({district,polygon,key,peak,rise})=>({
+      district,key,depth:getDepth(...peak,0,angle),
+      surfaces:surfaceMesh(key,polygon,district.height,peak,rise,getVisibleEdges(polygon,angle,tilt),angle,tilt)
+    })).sort((a,b)=>a.depth-b.depth);
+  },[buildings]);
   const houseShapes = useMemo(() => {
-    return buildings.map(({ district, polygon: footprint, pieceIdx }) => {
-      const polygon = footprint.map(([x,y]): [number, number] => [x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0)]);
-      const [cx, cy] = findInsidePoint(polygon);
-      const key = district.id + "-" + pieceIdx;
-      const rise = district.roofStyle === "pitched" && isConvex(polygon) ? ROOF_HEIGHT : 0;
-      const surfaces = surfaceMesh(key, polygon, district.height, [cx,cy], rise, getVisibleEdges(polygon,angle,tilt), angle, tilt);
+    return meshesForView(angle,tilt).map(({district,key,depth,surfaces})=>{
       const visible = surfaces.filter(face=>face.visible);
       const faces = visible.map(face=>face.vertices.map(({x,y}):[number,number]=>[Math.round(x*1000)/1000,Math.round(y*1000)/1000]));
       const polygons = faces.map(ring => [ring]);
@@ -382,10 +381,10 @@ export default function App() {
       const path = silhouette.flatMap(poly => poly.map(ring => "M" + ring.join("L") + "Z")).join(" ");
       return {
         district, key, path, surfaces, visible, depthFaces: visible.map(face=>depthFace(face.vertices)),
-        depth: getDepth(cx, cy, 0, angle),
+        depth,
       };
-    }).sort((a, b) => a.depth - b.depth);
-  }, [buildings, angle, tilt]);
+    });
+  }, [meshesForView, angle, tilt]);
 
   const housesRef = useRef<SVGGElement>(null);
   const ground=useMemo(()=>floorUnion?.length ? groundSurface(floorUnion,{angle,tilt}) : undefined,[floorUnion,angle,tilt]);
@@ -393,11 +392,35 @@ export default function App() {
     const faces=houseShapes.flatMap(h=>h.surfaces);
     return ground ? [ground,...faces] : faces;
   },[houseShapes,ground]);
-  const surfaceGraphics=useMemo(()=>graphics.map(g=>resolveDecal(g,sceneSurfaces)),[graphics,sceneSurfaces]);
+  const referenceScene=useMemo(()=>{
+    const views=new Map<string,Surface[]>();
+    return (view:Graphic["view"])=>{
+      const key=view.angle+","+view.tilt;
+      let faces=views.get(key);
+      if (!faces) {
+        faces=meshesForView(view.angle,view.tilt).flatMap(h=>h.surfaces);
+        if (floorUnion?.length) faces.unshift(groundSurface(floorUnion,view));
+        views.set(key,faces);
+      }
+      return faces;
+    };
+  },[meshesForView,floorUnion]);
+  const wrapCharts=useMemo(()=>{
+    const cache=new WeakMap<Graphic["bindings"],Pick<Graphic,"anchor"|"bindings">>();
+    return (g:Graphic)=>{
+      let sheet=cache.get(g.bindings);
+      if (!sheet) {
+        const {anchor,bindings}=resolveDecal(g,referenceScene(g.view));
+        sheet={anchor,bindings}; cache.set(g.bindings,sheet);
+      }
+      return {...g,...sheet};
+    };
+  },[referenceScene]);
+  const surfaceGraphics=useMemo(()=>graphics.map(g=>stickerMode(g)==="wrap" ? wrapCharts(g) : g),[graphics,wrapCharts]);
   const selectedGraphic=surfaceGraphics.find(g=>g.id===graphicId);
   const anchorFace=selectedGraphic && sceneSurfaces.filter(f=>f.visible &&
     Math.abs(f.screen[0]*f.screen[3]-f.screen[1]*f.screen[2])>1e-6 &&
-    selectedGraphic.bindings.some(b=>b.face===f.key)).sort((a,b)=>
+    selectedGraphic.bindings.some((b,i)=>b.face===f.key && i<(selectedGraphic.reach??Infinity) && b.region!=="M0 0Z")).sort((a,b)=>
     Number(b.key===selectedGraphic.anchor)-Number(a.key===selectedGraphic.anchor) ||
     Number(a.part==="ground")-Number(b.part==="ground"))[0];
   function chooseArt(art:Artwork|null) {
@@ -413,14 +436,18 @@ export default function App() {
         face && at ? {face,at} : undefined);
       if (replace) {
         projected.id=replace.id; projected.rotation=replace.rotation; projected.taper=replace.taper;
-        if (stickerCity(replace)===cityScope && face && at) {
+        projected.pins=replace.pins;
+        projected.width=replace.width;
+        if (face && at) {
           const binding=projected.bindings.find(b=>b.face===face.key);
           const old=replace.bindings.find(b=>b.face===face.key);
           if (binding && old) {
             const prev=chartToScreen(face,old), next=chartToScreen(face,binding);
             const center=next.inverse().transformPoint(at);
             projected.x=center.x; projected.y=center.y;
-            projected.width=replace.width*Math.hypot(prev.a,prev.b)/Math.hypot(next.a,next.b);
+            const direction=next.inverse().multiply(prev).rotate(replace.rotation);
+            projected.rotation=Math.atan2(direction.b,direction.a)*180/Math.PI;
+            if (mappingMode!==stickerMode(replace)) projected.width=replace.width*Math.hypot(direction.a,direction.b);
           }
         }
       }
@@ -444,7 +471,7 @@ export default function App() {
     try {
       const art=await importArtwork(file);
       chooseArt(art);
-      if (at && cityScope) place(art);
+      if (at && cityScope) place(art,face,at);
       else if(face && face.part!=="ground" && at) place(art,face,at);
     } catch { setGraphicError("Не удалось открыть изображение. Выберите SVG, PNG, JPEG или WebP."); }
   }
@@ -473,7 +500,11 @@ export default function App() {
     const {graphic:g,start,inverse,grip}=drag;
     const at=new DOMPoint(e.clientX,e.clientY).matrixTransform(inverse);
     let patch: Partial<Graphic>;
-    if(grip==="move") patch={x:g.x+at.x-start.x,y:g.y+at.y-start.y};
+    if(typeof grip==="number") {
+      const pins=g.pins??stickerNodes, inverseArt=artTransform(g).inverse();
+      const p=unwarp(inverseArt.transformPoint(start),g.taper),q=unwarp(inverseArt.transformPoint(at),g.taper);
+      patch={pins:movePin(pins,grip,{x:pins[grip].x+q.x-p.x,y:pins[grip].y+q.y-p.y})};
+    } else if(grip==="move") patch={x:g.x+at.x-start.x,y:g.y+at.y-start.y};
     else if(grip==="scale") {
       const ratio=Math.hypot(at.x-g.x,at.y-g.y)/Math.max(.001,Math.hypot(start.x-g.x,start.y-g.y));
       patch={width:Math.min(Math.max(3000,g.width),Math.max(1,g.width*ratio))};
@@ -487,10 +518,10 @@ export default function App() {
   // Route on the plan. A facade may cover a street on screen without occupying it on the ground.
   const lowestAltitude = Math.max(0, flow.altitude - flow.lift - flow.thickness);
   const footprints = useMemo(() => buildings.filter(({district,polygon}) =>
-    district.height + (district.roofStyle === "pitched" && isConvex(polygon) ? ROOF_HEIGHT : 0) >= lowestAltitude
+    district.height + (district.roofStyle === "pitched" ? (district.roofRise ?? ROOF_HEIGHT) : 0) >= lowestAltitude
   ).map(({ district, polygon }) => {
     const ring = polygon.map(([x, y]): [number, number] => {
-      const p = project(x + (district.offset?.x ?? 0), y + (district.offset?.y ?? 0), 0, 45, .5);
+      const p = project(x,y,0,45,.5);
       return [p.x, p.y];
     });
     return obstacle([...ring, ring[0]]);
@@ -642,7 +673,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
       }
       if(tool==="graphics") {
         const face=sceneSurfaces.find(f=>f.key===(e.target as Element).closest("[data-surface]")?.getAttribute("data-surface"));
-        if (pendingArt && cityScope) place(pendingArt);
+        if (pendingArt && cityScope) place(pendingArt,face,face ? scenePoint(e.clientX,e.clientY) : undefined);
         else if(pendingArt && face) place(pendingArt,face,scenePoint(e.clientX,e.clientY));
         return;
       }
@@ -728,9 +759,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
     const gridPt = getGridCoords(e, brushStroke.current ? flow.altitude : 0);
     if (moveHouse.current) {
       const { id, start, origin } = moveHouse.current;
-      setDistricts(prev => prev.map(d => d.id === id ? { ...d, offset: {
-        x: origin.x + gridPt.x - start.x, y: origin.y + gridPt.y - start.y,
-      } } : d));
+      changeFootprint(id,{offset:{x:origin.x+gridPt.x-start.x,y:origin.y+gridPt.y-start.y}});
       return;
     }
     if (brushStroke.current) { addStrokePoint(brushStroke.current, gridPt, .15); return; }
@@ -906,7 +935,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
           setCamera(data.camera);
         if (Array.isArray(data.districts)) {
           setDistricts(data.districts.map(({ colorOverride, ...d }: District & { colorOverride?: { top?: string } }) => ({
-            ...d, widthScale:d.widthScale && Number.isFinite(d.widthScale) ? Math.min(3,Math.max(.2,d.widthScale)) : undefined, fillColor: d.fillColor ?? colorOverride?.top,
+            ...d, depthScale:Number.isFinite(d.depthScale) ? Math.min(3,Math.max(.2,d.depthScale!)) : undefined,
+            roofRise:Number.isFinite(d.roofRise) ? Math.min(12,Math.max(.05,d.roofRise!)) : undefined,
+            widthScale:d.widthScale && Number.isFinite(d.widthScale) ? Math.min(3,Math.max(.2,d.widthScale)) : undefined, fillColor: d.fillColor ?? colorOverride?.top,
           })));
         }
         const colors = Array.isArray(data.houseColors) ? data.houseColors.filter(isColor) : [];
@@ -950,7 +981,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
           <button aria-pressed={eraserTarget==="houses"} onClick={()=>setEraserTarget("houses")}>Дома</button>
           <button aria-pressed={eraserTarget==="icons"} onClick={()=>setEraserTarget("icons")}>Иконки потока</button>
         </div></section>}
-        {tool==="graphics" && <GraphicPanel cityScope={cityScope} setCityScope={setCityScope} includeGround={includeGround} setIncludeGround={setIncludeGround} reproject={reproject} applyCity={art=>place(art)} hasHouses={!!houseShapes.length} mode={mappingMode} setMode={setMappingMode} pending={pendingArt} choose={chooseArt}
+        {tool==="graphics" && <GraphicPanel showMesh={showStickerMesh} setShowMesh={setShowStickerMesh} cityScope={cityScope} setCityScope={setCityScope} includeGround={includeGround} setIncludeGround={setIncludeGround} reproject={reproject} applyCity={art=>place(art)} hasHouses={!!houseShapes.length} mode={mappingMode} setMode={setMappingMode} pending={pendingArt} choose={chooseArt}
           upload={uploadArt} error={graphicError} graphics={graphics} selected={selectedGraphic} undoStart={pushHistory}
           select={id=>{const g=graphics.find(v=>v.id===id); if(g) selectSticker(g); chooseArt(null)}} edit={patch=>setGraphics(prev=>prev.map(g=>g.id===graphicId?{...g,...patch}:g))}
           remove={()=>{pushHistory();setGraphics(prev=>prev.filter(g=>g.id!==graphicId));setGraphicId("")}}
@@ -998,15 +1029,20 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         {selectedDistrict && tool === "select" && (
           <div style={{ marginBottom: 16, padding: 12, background: "#fff9c4", borderRadius: 4 }}>
             <h4 style={{ margin: "0 0 8px 0", fontSize: 12 }}>Выбранное здание</h4>
-            <label style={{ display: "block", fontSize: 12, marginBottom: 8 }}>
-              <div>Высота: {selectedDistrict.height.toFixed(1)}</div>
-              <input type="range" min="0.5" max="15" step="0.1" value={selectedDistrict.height} onChange={(e) => setDistricts((prev) => prev.map((d) => d.id === selectedDistrict.id ? { ...d, height: Number(e.target.value) } : d))} style={{ width: "100%" }} />
-            </label>
-            <label className="flow-range">Ширина здания <output>{(selectedDistrict.widthScale ?? 1).toFixed(2)}×</output>
-              <input type="range" min=".2" max="3" step=".05" value={selectedDistrict.widthScale ?? 1}
-                onPointerDown={pushHistory} onKeyDown={e=>{if(!e.repeat) pushHistory()}}
-                onChange={e=>{const widthScale=Number(e.target.value); setDistricts(prev=>prev.map(d=>d.id===selectedDistrict.id ? {...d,widthScale} : d))}}/>
-            </label>
+            {([["widthScale","X · Ширина",.2,3,.05],["depthScale","Y · Глубина",.2,3,.05],
+              ["height","Z · Высота стен",.5,15,.1],["roofRise","Высота скатной крыши",.05,12,.05]] as const).map(([key,label,min,max,step])=>{
+              if (key==="roofRise" && selectedDistrict.roofStyle!=="pitched") return null;
+              const value=selectedDistrict[key] ?? (key==="roofRise" ? ROOF_HEIGHT : 1);
+              return <label key={key} className="flow-range">{label} <output>{+value.toFixed(2)}{key.endsWith("Scale")?"×":""}</output>
+                <input type="range" aria-label={label} min={min} max={max} step={step} value={value}
+                  onPointerDown={pushHistory} onKeyDown={e=>{if(!e.repeat) pushHistory()}}
+                  onChange={e=>{
+                    const patch={[key]:Number(e.target.value)};
+                    if (key==="widthScale" || key==="depthScale") changeFootprint(selectedDistrict.id,patch);
+                    else setDistricts(prev=>prev.map(d=>d.id===selectedDistrict.id ? {...d,...patch} : d));
+                  }}/>
+              </label>;
+            })}
             <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
                <button aria-pressed={selectedDistrict.roofStyle==="flat"} onClick={() => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, roofStyle: "flat"} : d))} style={{ flex: 1, padding: 6, background: selectedDistrict.roofStyle === "flat" ? "#f4d03f" : "#eee", border: "1px solid #ccc", fontSize: 11 }}>Плоская</button>
                <button aria-pressed={selectedDistrict.roofStyle==="pitched"} onClick={() => setDistricts(prev => prev.map(d => d.id === selectedDistrict.id ? {...d, roofStyle: "pitched"} : d))} style={{ flex: 1, padding: 6, background: selectedDistrict.roofStyle === "pitched" ? "#f4d03f" : "#eee", border: "1px solid #ccc", fontSize: 11 }}>Скатная</button>
@@ -1256,7 +1292,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
 
             <g ref={housesRef} id="houses">
             <ArtworkDefs graphics={graphics}/>
-            {ground && <g data-surface={ground.key}><SurfacePrint face={ground} graphics={surfaceGraphics} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/></g>}
+            {ground && <g data-surface={ground.key}><SurfacePrint face={ground} graphics={surfaceGraphics} meshId={tool==="graphics" && showStickerMesh && !pendingArt ? graphicId : undefined} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/></g>}
             {houseShapes.map(({ district, key, visible, path }) => {
               const fill = houseColor(district, houseColors);
               return (
@@ -1266,7 +1302,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                     if (tool !== "select" || event.button !== 0) return;
                     event.stopPropagation();
                     pushHistory(); setSelectedId(district.id);
-                    moveHouse.current = { id: district.id, start: getGridCoords(event), origin: district.offset ?? { x: 0, y: 0 } };
+                    moveHouse.current = { id: district.id, start: getGridCoords(event), origin: actualOffset(district) };
                     svgRef.current?.setPointerCapture(event.pointerId);
                   }}
                   onClick={event => {
@@ -1275,7 +1311,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                   }}>
                   {visible.map(face=><g key={face.key} data-surface={face.key}>
                     <polygon data-part={face.part} points={face.vertices.map(p=>p.x+","+p.y).join(" ")} fill={fill} stroke="none" shapeRendering="crispEdges" />
-                    <SurfacePrint face={face} graphics={surfaceGraphics} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/>
+                    <SurfacePrint face={face} graphics={surfaceGraphics} meshId={tool==="graphics" && showStickerMesh && !pendingArt ? graphicId : undefined} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/>
                   </g>)}
                   <path data-part="outline" d={path} fill="none" stroke={showOutline ? "#1A1A1A" : "none"}
                     strokeWidth={1.5} strokeLinejoin="round" pointerEvents="none" />
@@ -1298,7 +1334,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                 <g mask={occlusion.length ? "url(#street-cover-"+i+")" : undefined}><use href={"#"+cityVariantId(icon.id,cityInk(icon.id,id))}
                 transform={`translate(${at.x} ${at.y}) rotate(${rotation}) scale(${size})`} /></g></g>)}
             </g>
-            {tool==="graphics" && selectedGraphic && !pendingArt && anchorFace &&
+            {tool==="graphics" && !showStickerMesh && selectedGraphic && !pendingArt && anchorFace &&
               <GraphicGizmo graphic={selectedGraphic} face={anchorFace} start={startGrip} />}
             <g className="ui-no-export">
               {brushCursor && nibFloor && <g pointerEvents="none" stroke="#38734e" fill="none">

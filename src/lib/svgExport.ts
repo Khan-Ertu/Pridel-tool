@@ -36,7 +36,7 @@ export function compositionSvg(layers: SVGGElement[], houses:SVGGElement, atoms:
   }
   for (const layer of layers) {
     const group = layer.cloneNode(true) as SVGGElement;
-    group.querySelectorAll(".ui-no-export").forEach(el => el.remove());
+    group.querySelectorAll(".ui-no-export, [data-editor-only]").forEach(el => el.remove());
     svg.appendChild(group);
   }
   return svg;
