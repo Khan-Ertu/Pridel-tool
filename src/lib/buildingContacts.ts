@@ -94,6 +94,8 @@ export function layoutBuildings(lots:Lot[], districts:District[], priority?:stri
       rings:group.map(lot=>lot.polygon.map(([a,b])=>[cx+(a-cx)*sx+x,cy+(b-cy)*sy+y]))});
   }
   const order=[...footprints.values()], fixed:Body[]=[];
+  const priorityOf=new Map(districts.map(d=>[d.id,d.locked?2:d.drawn?1:0]));
+  order.sort((a,b)=>priorityOf.get(b.id)!-priorityOf.get(a.id)!);
   const edited=priority && footprints.get(priority);
   if (edited) {
     const distance=(b:Body)=>Math.hypot(b.left+b.right-edited.left-edited.right,b.top+b.bottom-edited.top-edited.bottom);

@@ -8,6 +8,10 @@ export interface District {
   roofRise?: number;
   widthScale?: number;
   singleLot?: boolean;
+  footprint?: {pieceIdx:number; polygon:[number,number][]}[];
+  locked?: boolean;
+  drawn?: boolean;
+  generation?: string;
   fillColor?: string;
   offset?: { x: number; y: number };
 }

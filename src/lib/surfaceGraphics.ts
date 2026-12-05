@@ -1,12 +1,12 @@
-import { createSurfaceAtlas } from "./surfaceAtlas";
+import { drapeBindings } from "./drapeSheet";
 import earcut from "earcut";
 import { validPins } from "./stickerMesh";
-import polygonClipping from "polygon-clipping";
-import { project, unproject } from "./iso";
+import { visibleFaceRegions } from "./houseVisibility";
+import { project } from "./iso";
 
 type Pair = [number, number];
-type Matrix = [number, number, number, number, number, number];
-type Vertex = ReturnType<typeof project>;
+export type Matrix = [number, number, number, number, number, number];
+type Vertex = ReturnType<typeof project> & {world:[number,number,number]};
 type Point = { x: number; y: number };
 export type MappingMode = "wrap" | "anamorphic";
 export interface Artwork { name: string; src: string; aspect: number }
@@ -15,7 +15,11 @@ export interface Surface {
   groundRings?: Pair[][][]; visible: boolean;
   vertices: Vertex[]; uv: Point[]; screen: Matrix; chart: Matrix;
 }
-interface Binding { face: string; chart: Matrix; region?: string }
+export interface Binding {
+  face:string; chart:Matrix; region?:string;
+  patches?:{chart:Matrix; polygon:[number,number][]}[];
+  groundCuts?:[number,number][][];
+}
 export interface Graphic {
   scope?: "city" | "house";
   ground?: boolean;
@@ -33,7 +37,7 @@ const area = (m: Matrix) => m[0] * m[3] - m[1] * m[2];
 export const svgMatrix = (m: DOMMatrix) => "matrix(" + coefficients(m).join(" ") + ")";
 export const coordinates = (m: DOMMatrix, p: Point) => m.transformPoint(p);
 
-function isConvex(poly: [number, number][]): boolean {
+export function isConvex(poly: [number, number][]): boolean {
   if (poly.length < 4) return true;
   let sign = 0;
   for (let i = 0; i < poly.length; i++) {
@@ -51,9 +55,10 @@ function isConvex(poly: [number, number][]): boolean {
 // Each face has a stable local frame. Screen and unfolded coordinates share that frame.
 export function surfaceMesh(house: string, polygon: Pair[], height: number, peak: Pair, rise: number,
   visibleEdges: number[], angle: number, tilt: number): Surface[] {
-  const bottom = polygon.map(([x, y]) => project(x, y, 0, angle, tilt));
-  const top = polygon.map(([x, y]) => project(x, y, height, angle, tilt));
-  const apex = project(...peak, height + rise, angle, tilt);
+  const at=(x:number,y:number,z:number):Vertex=>({...project(x,y,z,angle,tilt),world:[x,y,z]});
+  const bottom = polygon.map(([x, y]) => at(x, y, 0));
+  const top = polygon.map(([x, y]) => at(x, y, height));
+  const apex = at(...peak, height + rise);
   const lengths = polygon.map(([x, y], i) => {
     const [u, v] = polygon[(i + 1) % polygon.length];
     return Math.hypot(x - u, y - v) * 32;
@@ -86,7 +91,7 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
     // walls. Triangulate the plan and share ridge vertices across internal edges.
     const indices=earcut(polygon.flat());
     type Knot={xyz:[number,number,number]; at:Vertex};
-    const knot=(x:number,y:number,z:number):Knot=>({xyz:[x,y,z],at:project(x,y,z,angle,tilt)});
+    const knot=(x:number,y:number,z:number):Knot=>({xyz:[x,y,z],at:at(x,y,z)});
     const corners=polygon.map(([x,y],i):Knot=>({xyz:[x,y,height],at:top[i]}));
     const ridges=new Map<string,Knot>();
     function facet(a:Knot,b:Knot,c:Knot,key:string) {
@@ -136,77 +141,34 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
   return walls;
 }
 
-// Map an edge in the neighbour's texture plane onto the same physical edge
-// in the unfolded decal. Matching both endpoints preserves the motif across the fold.
-function joinEdge(a: Point, b: Point, targetA: Point, targetB: Point) {
-  const x = b.x - a.x, y = b.y - a.y, lengthSquared = x*x + y*y;
-  const dx = targetB.x - targetA.x, dy = targetB.y - targetA.y;
-  const c = (dx*x + dy*y) / lengthSquared, s = (dy*x - dx*y) / lengthSquared;
-  return new DOMMatrix([c, s, -s, c, targetA.x - c*a.x + s*a.y, targetA.y - s*a.x - c*a.y]);
-}
-
-// A spanning tree provides a single physical unfolding. Prefer hinges between
-// visible faces, working outwards from the placement edge before the back seam.
-function unfold(anchor:Surface, house:Surface[], at?:Point):Binding[] {
-  const transforms=new Map<Surface,DOMMatrix>([[anchor,new DOMMatrix()]]);
-  const pending=new Set(house.filter(f=>f!==anchor));
-  const result:Binding[]=[{face:anchor.key,chart:anchor.chart}];
-  type Hinge={child:Surface;transform:DOMMatrix;priority:number;depth:number;distance:number};
-  const frontier:Hinge[]=[];
-  function addEdges(parent:Surface, depth:number) {
-    const frame=transforms.get(parent)!;
-    for (let i=0;i<parent.vertices.length;i++) {
-      const next=(i+1)%parent.vertices.length, a=parent.vertices[i], b=parent.vertices[next];
-      for (const child of pending) {
-        const j=child.vertices.indexOf(b);
-        if (j<0) continue;
-        const end=(j+1)%child.vertices.length;
-        if (child.vertices[end]!==a || Math.hypot(child.uv[j].x-child.uv[end].x,child.uv[j].y-child.uv[end].y)<1e-8) continue;
-        const transform=joinEdge(child.uv[j],child.uv[end],coordinates(frame,parent.uv[next]),coordinates(frame,parent.uv[i]));
-        const distance=at ? Math.hypot((a.x+b.x)/2-at.x,(a.y+b.y)/2-at.y) : 0;
-        frontier.push({child,transform,priority:Number(!child.visible)+Number(!parent.visible),depth,distance});
-      }
-    }
-  }
-  addEdges(anchor,1);
-  while (frontier.length) {
-    frontier.sort((a,b)=>b.priority-a.priority || b.depth-a.depth || b.distance-a.distance);
-    const edge=frontier.pop()!;
-    if (!pending.delete(edge.child)) continue;
-    transforms.set(edge.child,edge.transform);
-    result.push({face:edge.child.key,chart:coefficients(edge.transform.multiply(matrix(edge.child.chart)))});
-    addEdges(edge.child,edge.depth+1);
-  }
-  return result;
-}
-
 function visibleBindings(scene: Surface[]): Binding[] {
-  const nearer: { ring: Pair[]; left: number; right: number; top: number; bottom: number }[] = [];
   const result: Binding[] = [];
-  for (const face of [...scene].reverse()) {
-    if (!face.visible || Math.abs(area(face.screen)) < 1e-6) continue;
-    const ring = face.vertices.map(({ x, y }): Pair => [x, y]);
-    const xs = ring.map(p => p[0]), ys = ring.map(p => p[1]);
-    const box = { ring, left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
-    const covers = nearer.filter(n => n.left < box.right && n.right > box.left && n.top < box.bottom && n.bottom > box.top);
-    const visible = covers.length ? polygonClipping.difference([ring], ...covers.map(n => [n.ring])) : [[ring]];
-    nearer.push(box);
-    if (!visible.length) continue;
+  const houses=scene.filter(f=>f.part!=="ground");
+  for (const {face,rings} of visibleFaceRegions(houses).reverse()) {
+    if (!rings.length || Math.abs(area(face.screen)) < 1e-6) continue;
     const local = matrix(face.screen).inverse();
-    const region = visible.flatMap(poly => poly.map(loop => "M" + loop.map(([x, y]) => {
+    const region = rings.map(loop => "M" + loop.map(([x, y]) => {
       const p = coordinates(local, { x, y }); return p.x + "," + p.y;
-    }).join("L") + "Z")).join(" ");
+    }).join("L") + "Z").join(" ");
     result.push({ face: face.key, chart: face.screen, region });
+  }
+  const ground=scene.find(f=>f.part==="ground");
+  if (ground) {
+    const local=matrix(ground.screen).inverse();
+    const groundCuts=houses.filter(f=>f.visible).map(f=>f.vertices.map(v=>{
+      const p=local.transformPoint(v);return [p.x,p.y] as Pair;
+    }));
+    result.push({face:ground.key,chart:ground.screen,groundCuts});
   }
   return result;
 }
 
 export function groundSurface(floor:Pair[][][], view:Graphic["view"]):Surface {
-  const at=(x:number,y:number)=>project(x,y,0,view.angle,view.tilt);
+  const at=(x:number,y:number):Vertex=>({...project(x,y,0,view.angle,view.tilt),world:[x,y,0]});
   const groundRings=floor.map(poly=>poly.map(ring=>ring.map(([x,y]):Pair=>{
     const p=at(x,y); return [p.x,p.y];
   })));
-  const corners=floor.flat(2);
+  const corners=floor.length ? floor.flat(2) : [[-5,-5],[5,5]];
   let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
   for (const [x,y] of corners) {
     left=Math.min(left,x); right=Math.max(right,x); top=Math.min(top,y); bottom=Math.max(bottom,y);
@@ -214,71 +176,6 @@ export function groundSurface(floor:Pair[][][], view:Graphic["view"]):Surface {
   return {key:"ground",house:"",part:"ground",visible:true,groundRings,
     vertices:[at(left,top),at(right,top),at(right,bottom),at(left,bottom)], uv:[],
     screen:basis(at(0,0),at(1,0),at(0,1)),chart:[32,0,0,32,0,0]};
-}
-
-// The ground and each building share a physical edge. Align the unfolded
-// wall at that hinge with the floor plan to obtain one city-wide texture.
-function floorToNet(wall:Surface,binding:Binding,view:Graphic["view"]) {
-  const net=matrix(binding.chart).multiply(matrix(wall.chart).inverse());
-  const base=wall.vertices.slice(0,2).map(p=>{
-    const world=unproject(p.x,p.y,view.angle,view.tilt);
-    return {x:world.x*32,y:world.y*32};
-  });
-  return joinEdge(base[0],base[1],coordinates(net,wall.uv[0]),coordinates(net,wall.uv[1]));
-}
-
-function widestWall(house:Surface[]) {
-  return house.filter(f=>f.part==="wall").sort((a,b)=>
-    Number(b.visible)-Number(a.visible) || Math.abs(b.screen[0])-Math.abs(a.screen[0]))[0];
-}
-
-// All faces use one texture space. A chart may overlap a previously unfolded
-// chart at a closed corner or across lots. Assign each area of ink exactly once.
-export function partitionWrap(bindings:Binding[], scene:Surface[]):Binding[] {
-  const faces=new Map(scene.map(f=>[f.key,f]));
-  const claim=createSurfaceAtlas();
-  return bindings.map(binding=>{
-    const f=faces.get(binding.face)!;
-    const frame=matrix(binding.chart);
-    const toChart=frame.multiply(matrix(f.part==="ground"?f.screen:f.chart).inverse());
-    const source=f.groundRings ?? [[f.uv.map((p):Pair=>[p.x,p.y])]];
-    const free=claim(source.map(poly=>poly.map(ring=>ring.map(([x,y]):Pair=>{
-      const v=toChart.transformPoint({x,y});return [v.x,v.y];
-    }))));
-    if (!free) return binding;
-    const local=frame.inverse();
-    const region=free.map(ring=>"M"+ring.map(([x,y])=>{
-      const v=local.transformPoint({x,y});return v.x+","+v.y;
-    }).join("L")+"Z").join(" ");
-    // An empty path deliberately clips out a face already owned by another.
-    return {...binding,region:region || "M0 0Z"};
-  });
-}
-
-function wrapNet(houses:Surface[][],ground:Surface|undefined,scope:"house"|"city",view:Graphic["view"],
-  anchor:Surface,at?:Point) {
-  const bindings:Binding[]=[];
-  let groundChart=ground && matrix(ground.chart);
-  for (const faces of houses) {
-    const root=faces.includes(anchor) ? anchor : widestWall(faces);
-    const net=unfold(root,faces,at);
-    const wall=root.part==="wall" ? root : widestWall(faces);
-    const hinge=net.find(b=>b.face===wall.key);
-    if (!hinge) continue;
-    const toNet=floorToNet(wall,hinge,view);
-    if (scope==="city") {
-      const toFloor=toNet.inverse();
-      bindings.push(...net.map(b=>({...b,chart:coefficients(toFloor.multiply(matrix(b.chart)))})));
-    } else {
-      bindings.push(...net);
-      if (ground) groundChart=toNet.multiply(matrix(ground.chart));
-    }
-  }
-  const visible=new Set(houses.flat().filter(f=>f.visible).map(f=>f.key));
-  bindings.sort((a,b)=>Number(b.face===anchor.key)-Number(a.face===anchor.key) ||
-    Number(visible.has(b.face))-Number(visible.has(a.face)));
-  if (ground && groundChart) bindings.push({face:ground.key,chart:coefficients(groundChart)});
-  return bindings;
 }
 
 function stickerHouses(scene:Surface[],scope:"house"|"city",anchor:Surface) {
@@ -305,7 +202,7 @@ export function placeSticker(art:Artwork,mode:MappingMode,scope:"city"|"house",i
     const allowed=new Set(scene.filter(f=>f.house===root.house || f===ground).map(f=>f.key));
     bindings=visibleBindings(scene.filter(f=>f.part!=="ground" || includeGround)).filter(b=>scope==="city" || allowed.has(b.face));
   } else {
-    bindings=wrapNet(stickerHouses(scene,scope,root),ground,scope,view,root,hit?.at);
+    bindings=drapeBindings(stickerHouses(scene,scope,root),ground,root,hit?.at);
   }
   const byKey=new Map(scene.map(f=>[f.key,f]));
   const anchorKey=mode==="wrap" || scope==="house" ? root.key : bindings.find(b=>{
@@ -336,7 +233,10 @@ export function placeSticker(art:Artwork,mode:MappingMode,scope:"city"|"house",i
   const width=scope==="city" && mode==="anamorphic" ? Math.max(right-left,(bottom-top)*art.aspect)
     : Math.min(right-left,(bottom-top)*art.aspect)*1.25;
   const hinge=hit && mode==="wrap" ? matrix(root.screen).inverse().transformPoint(hit.at) : undefined;
-  return {id:crypto.randomUUID(),mode,scope,ground:!!ground,art,view,bindings,anchor:anchor.face,
+  // The contact mesh follows editable houses. Persist its reference frames
+  // and rebuild the tessellation from geometry on load or after an edit.
+  const savedBindings=mode==="wrap" ? bindings.map(({face,chart})=>({face,chart})) : bindings;
+  return {id:crypto.randomUUID(),mode,scope,ground:!!ground,art,view,bindings:savedBindings,anchor:anchor.face,
     hingeAt:hinge && {x:hinge.x,y:hinge.y},
     x:center.x,y:center.y,width:Math.max(1,width),rotation:0,taper:0};
 }
@@ -345,19 +245,29 @@ export function placeSticker(art:Artwork,mode:MappingMode,scope:"city"|"house",i
 // orbit. Register its anchor rigidly so changing a wall size does not stretch
 // the artwork. Old projects retain their saved placement as the reference.
 export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
-  if (g.mode==="anamorphic" || (g.mode==="decal" && g.scope==="city")) return g;
-  const root=scene.find(f=>f.key===g.anchor) ?? scene.find(f=>f.house===g.anchor.split("/")[0] && f.part==="roof" && f.visible);
-  const saved=g.bindings.find(b=>b.face===g.anchor);
+  if (g.mode==="anamorphic" || (g.mode==="decal" && g.scope==="city")) {
+    if (!g.bindings.some(b=>b.face==="ground" && !b.groundCuts)) return g;
+    const floor=visibleBindings(scene).find(b=>b.face==="ground");
+    return floor ? {...g,bindings:g.bindings.map(b=>b.face==="ground" ? {...b,region:undefined,groundCuts:floor.groundCuts} : b)} : g;
+  }
+  const sameHouse=g.anchor.split("/")[0];
+  const byKey=new Map(scene.map(f=>[f.key,f]));
+  const saved=g.bindings.find(b=>b.face===g.anchor && byKey.has(b.face)) ??
+    g.bindings.find(b=>byKey.get(b.face)?.house===sameHouse) ??
+    (g.scope==="city" ? g.bindings.find(b=>byKey.has(b.face)) : undefined);
+  const root=saved && byKey.get(saved.face);
   if (!root || !saved) return g;
   const scope=g.scope??"house",ground=g.ground ? scene.find(f=>f.part==="ground") : undefined;
-  const at=g.hingeAt ? matrix(root.screen).transformPoint(g.hingeAt) : undefined;
-  const net=wrapNet(stickerHouses(scene,scope,root),ground,scope,g.view,root,at);
+  const at=g.hingeAt && root.key===g.anchor ? matrix(root.screen).transformPoint(g.hingeAt) : undefined;
+  const net=drapeBindings(stickerHouses(scene,scope,root),ground,root,at);
   const current=net.find(b=>b.face===root.key);
   if (!current) return g;
   const from=matrix(current.chart),to=matrix(saved.chart);
   const angle=(Math.atan2(to.b,to.a)-Math.atan2(from.b,from.a))*180/Math.PI;
   const align=new DOMMatrix().translate(to.e,to.f).rotate(angle).translate(-from.e,-from.f);
-  return {...g,anchor:root.key,bindings:partitionWrap(net.map(b=>({...b,chart:coefficients(align.multiply(matrix(b.chart)))})),scene)};
+  const orient=(m:Matrix)=>coefficients(align.multiply(matrix(m)));
+  return {...g,anchor:root.key,bindings:net.map(b=>({...b,chart:orient(b.chart),
+    patches:b.patches?.map(p=>({...p,chart:orient(p.chart)}))}))};
 }
 
 export const chartToScreen = (face: Surface, binding: Binding) => matrix(face.screen).multiply(matrix(binding.chart).inverse());
@@ -397,6 +307,7 @@ export async function importArtwork(file: File): Promise<Artwork> {
 export function readGraphics(value: unknown): Graphic[] {
   if (value === undefined) return [];
   const validMatrix = (m: unknown): m is Matrix => Array.isArray(m) && m.length === 6 && m.every(Number.isFinite) && Math.abs(area(m as Matrix)) > 1e-9;
+  const validRing=(r:unknown)=>Array.isArray(r) && r.length>=3 && r.every(p=>Array.isArray(p) && p.length===2 && p.every(Number.isFinite));
   if (!Array.isArray(value) || !value.every((g: Graphic) => g && typeof g.id === "string" && /^[\w-]+$/.test(g.id) &&
     ["decal", "wrap", "anamorphic"].includes(g.mode) && (g.scope === undefined || g.scope === "city" || g.scope === "house") &&
     typeof g.art?.src==="string" && /^(data:image\/svg\+xml;charset=utf-8,|data:image\/(png|jpeg);base64,)/i.test(g.art.src) &&
@@ -406,7 +317,9 @@ export function readGraphics(value: unknown): Graphic[] {
     typeof g.art.name === "string" && Number.isFinite(g.art.aspect) && g.art.aspect > 0 &&
     [g.x, g.y, g.width, g.rotation, g.taper, g.view?.angle, g.view?.tilt].every(Number.isFinite) && g.width > 0 && Math.abs(g.taper) <= .85 &&
     g.view.tilt >= .5 && g.view.tilt <= 5 && Array.isArray(g.bindings) && g.bindings.some(b => b.face === g.anchor) &&
-    g.bindings.every(b => typeof b.face === "string" && validMatrix(b.chart) && (b.region === undefined || typeof b.region === "string"))) ||
+    g.bindings.every(b => typeof b.face === "string" && validMatrix(b.chart) && (b.region === undefined || typeof b.region === "string") &&
+      (b.groundCuts===undefined || Array.isArray(b.groundCuts) && b.groundCuts.every(validRing)) &&
+      (b.patches===undefined || Array.isArray(b.patches) && b.patches.every(p=>p && validMatrix(p.chart) && validRing(p.polygon))))) ||
     new Set(value.map(g => g.id)).size !== value.length) throw Error("Некорректные данные графики");
   return value;
 }

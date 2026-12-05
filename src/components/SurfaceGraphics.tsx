@@ -1,5 +1,5 @@
 import { stickerNodes, movablePin, warped, triangles } from "../lib/stickerMesh";
-import polygonClipping from "polygon-clipping";
+import { createSurfaceAtlas } from "../lib/surfaceAtlas";
 import { useId, useState } from "react";
 import {
   artTransform, chartToScreen, coordinates, svgMatrix, type Artwork, type Graphic,
@@ -50,52 +50,84 @@ export function ArtworkDefs({ graphics }: { graphics: Graphic[] }) {
   </g>)}</defs>;
 }
 
-export function SurfacePrint({ face, graphics, start, meshId }: { face: Surface; graphics: Graphic[]; meshId?:string; start?: StartGrip }) {
+// Adjacent SVG clips are antialiased independently. Give the earlier patch
+// a one-pixel underprint only along its internal edges. The outer face clip
+// still owns the silhouette. Use the same vector geometry in exported PDFs.
+function seamUnderprint(poly:number[][],later:{polygon:number[][]}[],screen:DOMMatrix) {
+  const strips:string[]=[];
+  for (let i=0;i<poly.length;i++) {
+    const a=poly[i],b=poly[(i+1)%poly.length];
+    if (!later.some(({polygon})=>[a,b].every(v=>polygon.some(p=>p[0]===v[0] && p[1]===v[1])))) continue;
+    const p=screen.transformPoint({x:a[0],y:a[1]}),q=screen.transformPoint({x:b[0],y:b[1]});
+    const dx=q.x-p.x,dy=q.y-p.y,length=Math.hypot(dx,dy);
+    if (length<.001) continue;
+    const x=-dy/length,y=dx/length;
+    strips.push([[p.x+x,p.y+y],[p.x-x,p.y-y],[q.x-x,q.y-y],[q.x+x,q.y+y]].join(" "));
+  }
+  return strips;
+}
+
+export function SurfacePrint({ face, graphics, start, meshId, frameId }: { face: Surface; graphics: Graphic[]; meshId?:string; frameId?:string; start?: StartGrip }) {
   const faceClip = useId();
   const targets = graphics.flatMap(g => {
     const index = g.bindings.findIndex(b => b.face === face.key);
     return index < 0 || (g.reach!==undefined && index>=g.reach) ? [] : [{ g, binding: g.bindings[index], index }];
   });
   if (!targets.length) return null;
-  return <g clipPath={"url(#" + faceClip + ")"}>
+  return <g clipPath={face.part==="ground" ? undefined : "url(#" + faceClip + ")"}>
     <clipPath id={faceClip}><polygon points={face.vertices.map(p => p.x + "," + p.y).join(" ")} /></clipPath>
-    {targets.map(({ g, binding, index }) => {
-      const id = "print-clip-" + g.id + "-" + index;
-      const chart = chartToScreen(face, binding);
+    {targets.flatMap(({ g, binding, index }) => (binding.patches ?? [{chart:binding.chart,polygon:undefined}]).map((patch,k) => {
+      const id = "print-clip-" + g.id + "-" + index+"-"+k;
+      if (patch.polygon) {
+        const toArt=artTransform(g).inverse().multiply(new DOMMatrix(patch.chart));
+        const pts=patch.polygon.map(([x,y])=>toArt.transformPoint({x,y}));
+        const extent=(1+Math.abs(g.taper))/2;
+        if (pts.every(p=>p.x< -extent) || pts.every(p=>p.x>extent) ||
+            pts.every(p=>p.y<-.5) || pts.every(p=>p.y>.5)) return null;
+      }
+      const region=patch.polygon ? "M"+patch.polygon.join("L")+"Z" : binding.region;
+      const chart = chartToScreen(face, {...binding,chart:patch.chart});
       const transform=chart.multiply(artTransform(g));
       const print=<><use href={"#print-"+g.id} transform={svgMatrix(transform)}/>
-        {meshId===g.id && start && <MeshOverlay graphic={g} chart={chart} start={start}/>}</>;
+        {meshId===g.id && start && <MeshOverlay graphic={g} chart={chart} start={start}/>}
+        {frameId===g.id && start && stickerMode(g)==="wrap" && <GraphicGizmo graphic={g} face={face} start={start} override={chart}/>}</>;
       let groundPath:string|undefined;
-      if (face.groundRings) {
+      if (face.part==="ground") {
+        const local=new DOMMatrix(face.screen).inverse().multiply(transform);
         const quad=[[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]].map(([x,y]):[number,number]=>{
-          const p=coordinates(transform,warped(x,y,g.taper)); return [p.x,p.y];
+          const p=coordinates(local,warped(x,y,g.taper)); return [p.x,p.y];
         });
-        const clipped=polygonClipping.intersection(face.groundRings,[quad]);
-        if (!clipped.length) return null;
-        groundPath=clipped.flatMap(poly=>poly.map(ring=>"M"+ring.join("L")+"Z")).join(" ");
+        const claim=createSurfaceAtlas();
+        if (binding.groundCuts?.length) claim(binding.groundCuts.map(r=>[r]));
+        const free=claim([[quad]]) ?? [quad];
+        if (!free.length) return null;
+        const screen=new DOMMatrix(face.screen);
+        groundPath=free.map(ring=>"M"+ring.map(([x,y])=>{const p=screen.transformPoint({x,y});return p.x+","+p.y;}).join("L")+"Z").join(" ");
       }
-      return <g key={g.id} data-graphic={g.id} clipPath={binding.region ? "url(#" + id + ")" : undefined}
+      return <g key={id} data-graphic={g.id} clipPath={region ? "url(#" + id + ")" : undefined}
         pointerEvents={start ? "visiblePainted" : "none"}
         onPointerDown={start ? e => start(e, g, chart, "move") : undefined}>
-        {binding.region && <clipPath id={id}>
-          <path d={binding.region} clipRule="evenodd" transform={svgMatrix(new DOMMatrix(face.screen))} />
+        {region && <clipPath id={id}>
+          <path d={region} clipRule="evenodd" transform={svgMatrix(new DOMMatrix(face.screen))} />
+          {patch.polygon && seamUnderprint(patch.polygon,binding.patches!.slice(k+1),new DOMMatrix(face.screen))
+            .map((points,i)=><polygon key={i} points={points}/>)}
         </clipPath>}
         {groundPath && <clipPath id={id+"-ground"}><path data-ground-bounds="" d={groundPath} clipRule="evenodd"/></clipPath>}
         {groundPath ? <g clipPath={"url(#"+id+"-ground)"}>{print}</g> : print}
       </g>;
-    })}</g>;
+    }))}</g>;
 }
 
-export function GraphicGizmo({ graphic: g, face, start }: { graphic: Graphic; face: Surface; start: StartGrip }) {
+export function GraphicGizmo({ graphic: g, face, start, override }: { graphic: Graphic; face: Surface; start: StartGrip; override?:DOMMatrix }) {
   const binding = g.bindings.find(b => b.face === face.key)!;
-  const chart = chartToScreen(face, binding), m = chart.multiply(artTransform(g));
+  const chart = override ?? chartToScreen(face, binding), m = chart.multiply(artTransform(g));
   const frame = [[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]].map(([x, y]) => coordinates(m, warped(x, y, g.taper)));
   const center = coordinates(chart, { x: g.x, y: g.y });
   const top = coordinates(m, { x: 0, y: -.5 });
   const length = Math.hypot(top.x - center.x, top.y - center.y) || 1;
   const turn = { x: top.x + 18 * (top.x - center.x) / length, y: top.y + 18 * (top.y - center.y) / length };
   const grips: [Grip, Point, string][] = [["move", center, "Переместить"], ["scale", frame[2], "Масштабировать"], ["rotate", turn, "Вращать"]];
-  return <g data-gizmo="" stroke="#3153b6" fill="white">
+  return <g data-editor-only="" data-gizmo="" stroke="#3153b6" fill="white">
     <polygon points={frame.map(p => p.x + "," + p.y).join(" ")} fill="none" strokeDasharray="5 3" pointerEvents="none" />
     <path d={`M${top.x},${top.y}L${turn.x},${turn.y}`} pointerEvents="none" />
     {grips.map(([kind, p, label]) => <circle key={kind} data-grip={kind} cx={p.x} cy={p.y} r={6}
