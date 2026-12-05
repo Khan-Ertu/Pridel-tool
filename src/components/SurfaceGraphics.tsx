@@ -175,6 +175,16 @@ export function GraphicPanel({ lay,showMesh,setShowMesh,mode, setMode, cityScope
     choose({ name: content, aspect: width / 132, src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(svg)) });
   }
   return <section className="flow-controls surface-panel"><h4>Графика на зданиях</h4>
+    {selected && !pending && <fieldset><legend>{selected.art.name}</legend>
+      <h4>Вращение в пространстве</h4>
+      <p>Поверните лист кольцами на сцене или задайте углы. Затем уложите его на поверхность.</p>
+      {(["x","y","z"] as const).map(axis=><label key={axis} className="flow-range">Ось {axis.toUpperCase()} <output>{Math.round(selected.pose?.[axis]??0)}°</output>
+        <input aria-label={"Поворот "+axis.toUpperCase()} type="range" min="-180" max="180" step="1" value={selected.pose?.[axis]??0}
+          onPointerDown={undoStart} onKeyDown={e=>{if(!e.repeat)undoStart()}}
+          onChange={e=>edit({pose:{...(selected.pose??initialPose(selected)),[axis]:Number(e.target.value)}})}/></label>)}
+      <button onClick={()=>{undoStart();if(selected.pose)lay();else edit({pose:initialPose(selected)})}}>
+        {selected.pose?"Уложить на поверхность":"Свободное вращение"}</button>
+    </fieldset>}
     <label>Способ проекции наклейки<select value={mode} onChange={e => setMode(e.target.value as MappingMode)}>
       {Object.entries(modes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label>
     <p>{mode==="wrap" ? "Рисунок переходит через рёбра между стенами и крышей." :
@@ -196,14 +206,6 @@ export function GraphicPanel({ lay,showMesh,setShowMesh,mode, setMode, cityScope
       <option value="" disabled>Выберите объект</option>
       {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {stickerCity(g) ? "Весь город" : "Один дом"} · {modes[stickerMode(g)]}</option>)}</select></label>}
     {selected && !pending && <fieldset><legend>{modes[stickerMode(selected)]}</legend>
-      <h4>Вращение в пространстве</h4>
-      <p>Поверните лист кольцами на сцене или задайте углы. Затем уложите его на поверхность.</p>
-      {(["x","y","z"] as const).map(axis=><label key={axis} className="flow-range">Ось {axis.toUpperCase()} <output>{Math.round(selected.pose?.[axis]??0)}°</output>
-        <input aria-label={"Поворот "+axis.toUpperCase()} type="range" min="-180" max="180" step="1" value={selected.pose?.[axis]??0}
-          onPointerDown={undoStart} onKeyDown={e=>{if(!e.repeat)undoStart()}}
-          onChange={e=>edit({pose:{...(selected.pose??initialPose(selected)),[axis]:Number(e.target.value)}})}/></label>)}
-      <button onClick={()=>{undoStart();if(selected.pose)lay();else edit({pose:initialPose(selected)})}}>
-        {selected.pose?"Уложить на поверхность":"Показать кольца вращения"}</button>
       {stickerMode(selected)==="wrap" && <label className="flow-range">Охват поверхностей
         <output>{Math.min(selected.reach??Infinity,selected.bindings.length)} / {selected.bindings.length}</output>
         <input type="range" min={1} max={selected.bindings.length} step={1} value={Math.min(selected.reach??Infinity,selected.bindings.length)}

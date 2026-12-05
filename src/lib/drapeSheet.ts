@@ -57,6 +57,8 @@ const area=(p:P[])=>p.reduce((s,a,i)=>s+cross(p[0],a,p[(i+1)%p.length]),0)/2;
 const key=(p:World)=>p.map(v=>Math.round(v*1e7)).join(",");
 
 export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor:Surface,at?:{x:number;y:number},range=2048):Binding[] {
+  if (anchor.part==="ground" && ground && !houses.length)
+    return [{face:ground.key,chart:ground.chart}];
   const triangles:Triangle[]=[];
   const edges=new Map<string,Link>();
   function add(face:string,uv:P[],world:World[],chart:Matrix,indices:number[]) {
@@ -100,6 +102,10 @@ export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor
   // The field is a generation tool. Continue the floor as far as the sheet
   // can reach, even with an empty field. Holes connect to real wall bases.
   const corners=[...footprints.flat(),...anchor.vertices.map(v=>v.world)];
+  if (anchor.part==="ground" && at) {
+    const [x,y]=apply(inverse(anchor.screen),[at.x,at.y]);
+    if(Number.isFinite(x) && Number.isFinite(y)) corners.push([x,y,0]);
+  }
   const margin=range/32+2;
   let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
   for (const [x,y] of corners) {left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);}
@@ -146,6 +152,7 @@ export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor
     for (let i=0;i<3;i++) {
       const next=tri.adjacent[i];
       if (!next || i===visit.entry) continue;
+      if (anchor.part==="ground" && tri.face!=="ground" && next.triangle.face==="ground") continue;
       const a=face[i],b=face[(i+1)%3];
       if (cross(a,b,origin)<=1e-8) continue;
       let lo=0,hi=1;

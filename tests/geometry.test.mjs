@@ -12,7 +12,7 @@ const { stickerNodes, movePin, validPins } = await vite.ssrLoadModule("/src/lib/
 const { orderHouses,frontHouseFace,visibleSticker } = await vite.ssrLoadModule("/src/lib/houseVisibility.ts");
 const { rotateWorld, turnOnAxis } = await vite.ssrLoadModule("/src/lib/stickerPose.ts");
 const { surfaceMesh,groundSurface } = await vite.ssrLoadModule("/src/lib/surfaceGraphics.ts");
-const { simpleFootprint,freeFootprints } = await vite.ssrLoadModule("/src/lib/footprint.ts");
+const { simpleFootprint,freeFootprints,streetEnvelope } = await vite.ssrLoadModule("/src/lib/footprint.ts");
 const { drapeBindings } = await vite.ssrLoadModule("/src/lib/drapeSheet.ts");
 
 const rect = (x, y, w, h) => [[x,y], [x+w,y], [x+w,y+h], [x,y+h]];
@@ -145,4 +145,20 @@ test("a dragged pin stops before a triangle turns inside out", () => {
   assert.notDeepEqual(pins[12],stickerNodes[12]);
   assert.ok(pins[12].x < .5);
   for (const [i,p] of stickerNodes.entries()) if (i !== 12) assert.deepEqual(pins[i],p);
+});
+
+test("reserved streets follow concave pen lots and change width", () => {
+  const lot=[[0,0],[6,0],[6,2],[2,2],[2,6],[0,6]];
+  for(const width of [.2,1,3]) {
+    const envelope=streetEnvelope(lot,width);
+    const plots=freeFootprints(rect(-6,-6,20,20),envelope);
+    const strip=rect(2,2,.99*width,4);
+    for(const plot of plots) assert.deepEqual(polygonClipping.intersection([plot],[strip]),[]);
+    assert.equal(Math.max(...envelope[0].map(p=>p[0])),6+width);
+  }
+});
+
+test("open ground has a single continuous chart beyond the field", () => {
+  const floor=groundSurface([],{angle:23,tilt:1});
+  assert.deepEqual(drapeBindings([],floor,floor,{x:9000,y:-8000}),[{face:"ground",chart:floor.chart}]);
 });

@@ -24,6 +24,7 @@ export interface Graphic {
   pose?:{x:number;y:number;z:number;face:string;chart:Matrix};
   scope?: "city" | "house";
   ground?: boolean;
+  groundHouse?: string;
   hingeAt?:Point;
   reach?: number;
   pins?: {x:number;y:number}[];
@@ -179,10 +180,10 @@ export function groundSurface(floor:Pair[][][], view:Graphic["view"]):Surface {
     screen:basis(at(0,0),at(1,0),at(0,1)),chart:[32,0,0,32,0,0]};
 }
 
-function stickerHouses(scene:Surface[],scope:"house"|"city",anchor:Surface) {
+function stickerHouses(scene:Surface[],scope:"house"|"city",anchor:Surface,house=anchor.house) {
   const houses=new Map<string,Surface[]>();
   for (const f of scene) {
-    if (f.part==="ground" || (scope==="house" && f.house!==anchor.house)) continue;
+    if (f.part==="ground" || (scope==="house" && f.house!==house)) continue;
     const group=houses.get(f.house) ?? [];
     group.push(f); houses.set(f.house,group);
   }
@@ -259,8 +260,20 @@ export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
   const root=saved && byKey.get(saved.face);
   if (!root || !saved) return g;
   const scope=g.scope??"house",ground=g.ground ? scene.find(f=>f.part==="ground") : undefined;
+  if (root.part==="ground" && ground) {
+    const toArt=artTransform(g).inverse().multiply(matrix(saved.chart));
+    const limit=(1+Math.abs(g.taper))/2;
+    const nearby=stickerHouses(scene,scope,root,g.groundHouse).some(house=>{
+      const points=house.filter(f=>f.part==="wall").map(f=>{
+        const [x,y]=f.vertices[0].world;return toArt.transformPoint({x,y});
+      });
+      return points.length && !(points.every(p=>p.x < -limit) || points.every(p=>p.x > limit) ||
+        points.every(p=>p.y < -.5) || points.every(p=>p.y > .5));
+    });
+    if (!nearby) return {...g,anchor:root.key,bindings:[{face:root.key,chart:saved.chart}]};
+  }
   const at=g.hingeAt && root.key===g.anchor ? matrix(root.screen).transformPoint(g.hingeAt) : undefined;
-  const net=drapeBindings(stickerHouses(scene,scope,root),ground,root,at,foldRange(g));
+  const net=drapeBindings(stickerHouses(scene,scope,root,root.part==="ground"?g.groundHouse:root.house),ground,root,at,foldRange(g));
   const current=net.find(b=>b.face===root.key);
   if (!current) return g;
   const from=matrix(current.chart),to=matrix(saved.chart);

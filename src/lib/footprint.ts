@@ -42,3 +42,18 @@ export function freeFootprints(lot:Ring,reserved:Ring[]):Ring[] {
   for (const poly of polygonClipping.difference([lot],...reserved.map(r=>[r]))) split(poly);
   return simple;
 }
+
+// Sweep a disk along the actual perimeter, including re-entrant pen corners.
+export function streetEnvelope(ring:Ring, width:number):Ring[] {
+  const pieces:Ring[]=[ring];
+  ring.forEach(([x,y],i)=>{
+    const [u,v]=ring[(i+1)%ring.length],length=Math.hypot(u-x,v-y);
+    if (!length) return;
+    const nx=(v-y)*width/length,ny=(x-u)*width/length;
+    pieces.push([[x+nx,y+ny],[u+nx,v+ny],[u-nx,v-ny],[x-nx,y-ny]]);
+    pieces.push(Array.from({length:16},(_,j)=>[x+width*Math.cos(j*Math.PI/8),y+width*Math.sin(j*Math.PI/8)]));
+  });
+  // Snap coincident disk/edge endpoints before boolean operations.
+  const rings=pieces.map(r=>r.map(([x,y]):Ring[number]=>[Math.round(x*1e7)/1e7,Math.round(y*1e7)/1e7]));
+  return polygonClipping.union([rings[0]],...rings.slice(1).map(r=>[r])).map(p=>p[0].slice(0,-1));
+}

@@ -2,7 +2,7 @@ import { useMemo, useRef } from "react";
 import { project } from "../lib/iso";
 import { visibleSticker } from "../lib/houseVisibility";
 import { artTransform, svgMatrix, type Graphic, type Surface } from "../lib/surfaceGraphics";
-import { posedSticker, turnOnAxis, type Axis } from "../lib/stickerPose";
+import { initialPose, posedSticker, turnOnAxis, type Axis } from "../lib/stickerPose";
 import { MeshOverlay, type StartGrip } from "./SurfaceGraphics";
 
 const axes:Axis[]=["x","y","z"];
@@ -48,13 +48,16 @@ export function SpatialArtwork({graphics,scene,angle,tilt,selected,showMesh,star
     const model=posedSticker(g,face,angle,tilt),rings=visibleSticker(model.plane,scene);
     return [{g,...model,rings,depth:project(...model.pivot,angle,tilt).depth}];
   }).sort((a,b)=>a.depth-b.depth),[graphics,scene,angle,tilt]);
-  return <>{layers.map(({g,pivot,chart,rings})=><g key={g.id} data-spatial-art={g.id}>
+  const flat=graphics.find(g=>g.id===selected);
+  const preview=flat && {...flat,pose:flat.pose??initialPose(flat)};
+  const support=preview && scene.find(f=>f.key===preview.pose.face);
+  return <>{layers.map(({g,chart,rings})=><g key={g.id} data-spatial-art={g.id}>
     {rings.length>0 && <><clipPath id={"pose-"+g.id}><path data-art-bounds="" d={rings.map(r=>"M"+r.join("L")+"Z").join(" ")} clipRule="nonzero"/></clipPath>
       <g clipPath={"url(#pose-"+g.id+")"} pointerEvents={start?"visiblePainted":"none"}
         onPointerDown={start?e=>start(e,g,chart,"move"):undefined}>
         <use href={"#print-"+g.id} transform={svgMatrix(chart.multiply(artTransform(g)))}/>
         {showMesh && selected===g.id && start && <MeshOverlay graphic={g} chart={chart} start={start}/>}
       </g></>}
-    {selected===g.id && <Rings {...{g,pivot,angle,tilt,edit,begin}}/>}
-  </g>)}</>;
+  </g>)}{preview && support && <Rings g={preview} pivot={posedSticker(preview,support,angle,tilt).pivot}
+    {...{angle,tilt,edit,begin}}/>}</>;
 }

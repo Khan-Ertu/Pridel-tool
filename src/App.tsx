@@ -2,9 +2,9 @@ import { movePin, stickerNodes, unwarp } from "./lib/stickerMesh";
 import { layoutBuildings } from "./lib/buildingContacts";
 import { orderHouses, frontHouseFace, hiddenByEarlierFace } from "./lib/houseVisibility";
 import { foldRange } from "./lib/surfaceGraphics";
-import { posedSticker } from "./lib/stickerPose";
+import { initialPose, posedSticker } from "./lib/stickerPose";
 import { SpatialArtwork } from "./components/SpatialArtwork";
-import { freeFootprints, simpleFootprint } from "./lib/footprint";
+import { freeFootprints, simpleFootprint, streetEnvelope } from "./lib/footprint";
 import { useDrawingExport } from "./components/ExportFormat";
 import { CityInkControls, cityVariantId } from "./components/CityInkControls";
 import { tintIcon } from "./lib/tracePalette";
@@ -366,11 +366,10 @@ export default function App() {
   const generation=districts.find(d=>!d.footprint && d.generation)?.generation;
   const sites=useMemo(()=>districts.filter(d=>!d.drawn && (!generation || !d.footprint || d.generation===generation)),[districts,generation]);
   const reserves=useMemo(()=>{
-    if (!generation) return [];
-    const saved=districts.filter(d=>d.footprint && d.generation!==generation);
+    const saved=districts.filter(d=>!d.vacant && d.footprint && (d.drawn || (generation && d.generation!==generation)));
     const pieces=saved.flatMap(d=>d.footprint!.map(p=>({...p,district:d})));
-    return layoutBuildings(pieces,saved).buildings.map(b=>b.polygon);
-  },[districts,generation]);
+    return layoutBuildings(pieces,saved).buildings.flatMap(b=>streetEnvelope(b.polygon,roadWidth));
+  },[districts,generation,roadWidth]);
   const voronoi = useMemo(() => cityVoronoi(sites, gridBounds), [sites, gridBounds]);
   const lots = useMemo(() => cityLots(districts, sites, voronoi, roadWidth, floorUnion,reserves), [districts,sites,voronoi,roadWidth,floorUnion,reserves]);
 
@@ -437,13 +436,14 @@ export default function App() {
     };
   },[meshesForView,floorUnion]);
   const wrapCharts=useMemo(()=>{
-    const cache=new WeakMap<Graphic["bindings"],Pick<Graphic,"anchor"|"bindings">&{range:number}>();
+    const cache=new WeakMap<Graphic["bindings"],Pick<Graphic,"anchor"|"bindings">&{range:number;groundState:string}>();
     return (g:Graphic)=>{
       let sheet=cache.get(g.bindings);
       const range=foldRange(g);
-      if (!sheet || sheet.range!==range) {
+      const groundState=g.anchor==="ground"?[g.x,g.y,g.rotation,g.width,g.taper].join(","):"";
+      if (!sheet || sheet.range!==range || sheet.groundState!==groundState) {
         const {anchor,bindings}=resolveDecal(g,referenceScene(g.view));
-        sheet={anchor,bindings,range}; cache.set(g.bindings,sheet);
+        sheet={anchor,bindings,range,groundState}; cache.set(g.bindings,sheet);
       }
       return {...g,anchor:sheet.anchor,bindings:sheet.bindings};
     };
@@ -540,7 +540,21 @@ export default function App() {
       const pins=g.pins??stickerNodes, inverseArt=artTransform(g).inverse();
       const p=unwarp(inverseArt.transformPoint(start),g.taper),q=unwarp(inverseArt.transformPoint(at),g.taper);
       patch={pins:movePin(pins,grip,{x:pins[grip].x+q.x-p.x,y:pins[grip].y+q.y-p.y})};
-    } else if(grip==="move") patch={x:g.x+at.x-start.x,y:g.y+at.y-start.y};
+    } else if(grip==="move") {
+      patch={x:g.x+at.x-start.x,y:g.y+at.y-start.y};
+      if (!g.pose && stickerMode(g)==="wrap") {
+        const client=inverse.inverse().transformPoint({x:patch.x,y:patch.y});
+        const point=scenePoint(client.x,client.y),face=surfaceAt(point);
+        if (face && (face.part!=="ground" || g.ground) &&
+            (face.part==="ground" || stickerCity(g) || g.anchor==="ground" || face.house===g.anchor.split("/")[0])) {
+          const hinge=new DOMMatrix(face.screen).inverse().transformPoint(point);
+          const center=new DOMMatrix(face.chart).transformPoint(hinge);
+          if(Number.isFinite(center.x) && Number.isFinite(center.y))
+            patch={anchor:face.key,groundHouse:face.part==="ground"?(g.groundHouse??g.anchor.split("/")[0]):face.house,bindings:[{face:face.key,chart:face.chart}],view:{angle,tilt},
+              hingeAt:{x:hinge.x,y:hinge.y},x:center.x,y:center.y};
+        }
+      }
+    }
     else if(grip==="scale") {
       const ratio=Math.hypot(at.x-g.x,at.y-g.y)/Math.max(.001,Math.hypot(start.x-g.x,start.y-g.y));
       patch={width:Math.min(Math.max(3000,g.width),Math.max(1,g.width*ratio))};
@@ -1369,6 +1383,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                     </g>
                   );
                 })}
+                {reserves.map((ring,i)=><polygon key={"reserved-road-"+i} fill="#95a5a6" points={ring.map(([x,y])=>{
+                  const p=project(x,y,0,angle,tilt);return p.x+","+p.y;
+                }).join(" ")}/> )}
               </g>
             )}
 
@@ -1434,7 +1451,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
             })}
             <SpatialArtwork graphics={surfaceGraphics} scene={sceneSurfaces} angle={angle} tilt={tilt} showMesh={showStickerMesh}
               selected={tool==="graphics" && !pendingArt?graphicId:undefined} start={tool==="graphics" && !pendingArt?startGrip:undefined}
-              begin={pushHistory} edit={(id,angles)=>setGraphics(prev=>prev.map(g=>g.id===id && g.pose?{...g,pose:{...g.pose,...angles}}:g))}/>
+              begin={pushHistory} edit={(id,angles)=>setGraphics(prev=>prev.map(g=>g.id===id && selectedGraphic?{...g,pose:{...(g.pose??initialPose(selectedGraphic)),...angles}}:g))}/>
             </g>
 
             <g ref={flowRef} id="icon-flow" pointerEvents="none">
