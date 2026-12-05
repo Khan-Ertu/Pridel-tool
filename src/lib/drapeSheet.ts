@@ -1,113 +1,171 @@
 import earcut from "earcut";
 import type { Binding, Matrix, Surface } from "./surfaceGraphics";
 
-type Pair=[number,number];
-const cross=(a:Pair,b:Pair,c:Pair)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
-const frame=(a:Pair,b:Pair,c:Pair)=>new DOMMatrix([b[0]-a[0],b[1]-a[1],c[0]-a[0],c[1]-a[1],a[0],a[1]]);
-const values=(m:DOMMatrix):Matrix=>[m.a,m.b,m.c,m.d,m.e,m.f];
-
-// The eaves and foundation are two shared rings in a single material disk.
-// Each facade occupies the strip between them, the roof fills the interior,
-// and the ground continues from the foundation in the same coordinates.
-export function eaveCoordinates(base:Pair[],height:number,tris:number[]):Pair[] {
-  const n=base.length,edges=base.map((a,i)=>{
-    const b=base[(i+1)%n],x=b[0]-a[0],y=b[1]-a[1],len=Math.hypot(x,y);
-    return {x:-y/len,y:x/len,len};
-  });
-  const area2=base.reduce((s,p,i)=>s+cross(base[0],p,base[(i+1)%n]),0);
-  const radius=area2/edges.reduce((s,e)=>s+e.len,0);
-  const inset=height*radius/(height+radius);
-  if (base.every((p,i)=>cross(p,base[(i+1)%n],base[(i+2)%n])>=-1e-10)) {
-    const cx=base.reduce((s,p)=>s+p[0]/n,0),cy=base.reduce((s,p)=>s+p[1]/n,0);
-    const k=radius/(height+radius);
-    return base.map(([x,y])=>[cx+k*(x-cx),cy+k*(y-cy)]);
-  }
-  const moves=edges.map((e,i)=>{
-    const p=edges[(i+n-1)%n],d=Math.max(.001,1+e.x*p.x+e.y*p.y);
-    return [(e.x+p.x)/d,(e.y+p.y)/d];
-  });
-  // A narrow concave wing can limit how much material a single wall takes.
-  // Positive areas on the entire triangulated disk guarantee no folds in UV.
-  for (let step=inset; step>=inset*Number.EPSILON && step>0; step/=2) {
-    const inner:Pair[]=base.map(([x,y],i)=>[x+step*moves[i][0],y+step*moves[i][1]]);
-    if (!inner.every((p,i)=>{const j=(i+1)%n;return cross(base[i],base[j],inner[j])>0 && cross(base[i],inner[j],p)>0;})) continue;
-    if (tris.every((a,i)=>i%3!==0 || cross(inner[a],inner[tris[i+1]],inner[tris[i+2]])>0)) return inner;
-  }
-  return base;
+type P=[number,number];
+type World=[number,number,number];
+type Triangle={face:string; uv:P[]; world:World[]; chart:Matrix; adjacent:(Link|undefined)[]};
+type Link={triangle:Triangle; edge:number};
+type Window=[P,P];
+const identity:Matrix=[1,0,0,1,0,0];
+const cross=(a:P,b:P,c:P)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+const mix=(a:P,b:P,t:number):P=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+const apply=(m:Matrix,p:P):P=>[m[0]*p[0]+m[2]*p[1]+m[4],m[1]*p[0]+m[3]*p[1]+m[5]];
+function multiply(a:Matrix,b:Matrix):Matrix {
+  return [a[0]*b[0]+a[2]*b[1],a[1]*b[0]+a[3]*b[1],a[0]*b[2]+a[2]*b[3],a[1]*b[2]+a[3]*b[3],...apply(a,[b[4],b[5]])];
+}
+function inverse(m:Matrix):Matrix {
+  const d=m[0]*m[3]-m[2]*m[1];
+  return [m[3]/d,-m[1]/d,-m[2]/d,m[0]/d,(m[2]*m[5]-m[3]*m[4])/d,(m[1]*m[4]-m[0]*m[5])/d];
 }
 
-export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor:Surface,at?:{x:number;y:number}) {
-  const result:Binding[]=[],cuts:Pair[][]=[];
-  for (const faces of houses) {
-    const walls=faces.filter(f=>f.part==="wall");
-    if (!walls.length) continue;
-    const base:Pair[]=walls.map(f=>{const [x,y]=f.vertices[0].world;return [x,y];});
-    const indices=earcut(base.flat()),inner=eaveCoordinates(base,walls[0].vertices[2].world[2],indices);
-    cuts.push(base);
-    function roofPoint([x,y]:number[]):Pair {
-      const p:Pair=[x,y];
-      const corner=base.findIndex(q=>x===q[0] && y===q[1]);
-      if (corner>=0) return inner[corner];
-      for (let i=0;i<indices.length;i+=3) {
-        const [a,b,c]=indices.slice(i,i+3),den=cross(base[a],base[b],base[c]);
-        const u=cross(base[a],p,base[c])/den,v=cross(base[a],base[b],p)/den;
-        if (u>=-1e-7 && v>=-1e-7 && u+v<=1+1e-7) return [
-          inner[a][0]+u*(inner[b][0]-inner[a][0])+v*(inner[c][0]-inner[a][0]),
-          inner[a][1]+u*(inner[b][1]-inner[a][1])+v*(inner[c][1]-inner[a][1])];
+// Join the two physical endpoints with a translation and a unit rotation.
+// Intrinsic UV coordinates already measure world lengths at 32 units per tile.
+export function hingeTransform(a:P,b:P,targetA:P,targetB:P):Matrix {
+  const x=b[0]-a[0],y=b[1]-a[1],u=targetB[0]-targetA[0],v=targetB[1]-targetA[1];
+  const n=Math.hypot(x,y)*Math.hypot(u,v);
+  const c=(x*u+y*v)/n,s=(x*v-y*u)/n;
+  return [c,s,-s,c,targetA[0]-c*a[0]+s*a[1],targetA[1]-s*a[0]-c*a[1]];
+}
+
+function halfPlane(poly:P[],dist:(p:P)=>number):P[] {
+  const out:P[]=[];
+  let a=poly[poly.length-1];
+  for (const b of poly) {
+    const da=dist(a),db=dist(b);
+    if ((da>=0)!==(db>=0)) out.push(mix(a,b,da/(da-db)));
+    if (db>=0) out.push(b);
+    a=b;
+  }
+  return out;
+}
+
+export function clipToContact(subject:P[],contact:P[]) {
+  let result=subject;
+  for(let i=0;i<contact.length && result.length;i++) {
+    const a=contact[i],b=contact[(i+1)%contact.length];
+    result=halfPlane(result,p=>cross(a,b,p));
+  }
+  return result.length>=3 && Math.abs(area(result))>1e-10 ? result : [];
+}
+
+function nearest(p:P,a:P,b:P):P {
+  const dx=b[0]-a[0],dy=b[1]-a[1];
+  return mix(a,b,Math.max(0,Math.min(1,((p[0]-a[0])*dx+(p[1]-a[1])*dy)/(dx*dx+dy*dy || 1))));
+}
+const distance=(a:P,b:P)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+const area=(p:P[])=>p.reduce((s,a,i)=>s+cross(p[0],a,p[(i+1)%p.length]),0)/2;
+const key=(p:World)=>p.map(v=>Math.round(v*1e7)).join(",");
+
+export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor:Surface,at?:{x:number;y:number},range=2048):Binding[] {
+  const triangles:Triangle[]=[];
+  const edges=new Map<string,Link>();
+  function add(face:string,uv:P[],world:World[],chart:Matrix,indices:number[]) {
+    // Earcut can omit a straight boundary vertex. Keep that hinge endpoint
+    // so the adjoining roof, facade and floor have identical edge segments.
+    const used=new Set(indices);
+    for (let v=0;v<uv.length;v++) {
+      if (used.has(v)) continue;
+      for (let k=0;k<indices.length;k+=3) {
+        const [i,j,h]=indices.slice(k,k+3);
+        for (const [a,b,c] of [[i,j,h],[j,h,i],[h,i,j]]) {
+          if (distance(uv[v],uv[a])<1e-8 || distance(uv[v],uv[b])<1e-8 ||
+              distance(nearest(uv[v],uv[a],uv[b]),uv[v])>1e-8) continue;
+          indices.splice(k,3,a,v,c);indices.push(v,b,c);
+          used.add(v);break;
+        }
       }
-      throw Error("Вершина крыши находится за пределами основания");
     }
-    for (const f of faces) {
-      const w=walls.indexOf(f),j=(w+1)%base.length;
-      const uv=w>=0 ? [base[w],base[j],inner[j],inner[w]] : f.vertices.map(p=>roofPoint(p.world));
-      const inverse=new DOMMatrix(f.chart).inverse();
-      const local=f.uv.map(p=>{const q=inverse.transformPoint(p);return [q.x,q.y] as Pair;});
-      const triangles=w>=0 ? [0,1,2,0,2,3] : f.vertices.length===3 ? [0,1,2] : indices;
-      const patches:NonNullable<Binding["patches"]>=[];
-      function add(src:[Pair,Pair,Pair],dst:[Pair,Pair,Pair]) {
-        const m=frame(...dst).multiply(frame(...src).inverse());
-        patches.push({chart:values(new DOMMatrix().scale(32).multiply(m)),polygon:src});
+    for (let k=0;k<indices.length;k+=3) {
+      const ids=indices.slice(k,k+3);
+      const tri:Triangle={face,uv:ids.map(i=>uv[i]),world:ids.map(i=>world[i]),chart,adjacent:[]};
+      if (Math.abs(area(tri.uv))<1e-9) continue;
+      triangles.push(tri);
+      for (let i=0;i<3;i++) {
+        const a=key(tri.world[i]),b=key(tri.world[(i+1)%3]);
+        const opposite=edges.get(b+";"+a);
+        const link={triangle:tri,edge:i};
+        if (opposite) {tri.adjacent[i]=opposite;opposite.triangle.adjacent[opposite.edge]=link;}
+        edges.set(a+";"+b,link);
       }
-      for (let i=0;i<triangles.length;i+=3) {
-        const [a,b,c]=triangles.slice(i,i+3);
-        add([local[a],local[b],local[c]],[uv[a],uv[b],uv[c]]);
-      }
-      if (!patches.length) continue;
-      const planar=patches.every(p=>p.chart.every((v,k)=>Math.abs(v-patches[0].chart[k])<1e-7));
-      if (w>=0 && !planar) {
-        // Bilinear interpolation distributes corner strain across the facade.
-        // One diagonal across a whole wall would put a false crease in type.
-        patches.length=0;
-        const steps=4;
-        function grid(corners:Pair[]) {
-          return Array.from({length:(steps+1)**2},(_,i):Pair=>{
-            const u=(i%(steps+1))/steps,v=Math.floor(i/(steps+1))/steps;
-            const coord=(k:number)=>(1-v)*((1-u)*corners[0][k]+u*corners[1][k])+v*((1-u)*corners[3][k]+u*corners[2][k]);
-            return [coord(0),coord(1)];
-          });
-        }
-        const src=grid(local),dst=grid(uv);
-        for (let y=0;y<steps;y++) for (let x=0;x<steps;x++) {
-          const a=y*(steps+1)+x,b=a+1,d=a+steps+1,c=d+1;
-          add([src[a],src[b],src[c]],[dst[a],dst[b],dst[c]]);
-          add([src[a],src[c],src[d]],[dst[a],dst[c],dst[d]]);
-        }
-      }
-      const hit=f===anchor && at ? new DOMMatrix(f.screen).inverse().transformPoint(at) : undefined;
-      const chosen=hit && patches.find(({polygon:[a,b,c]})=>{
-        const p:Pair=[hit.x,hit.y],s=Math.sign(cross(a,b,c));
-        return [cross(a,b,p),cross(b,c,p),cross(c,a,p)].every(v=>s*v>=-1e-8);
-      });
-      const chart=(chosen || patches[0]).chart;
-      result.push({face:f.key,chart,...(planar?{}:{patches})});
     }
   }
-  if (ground) result.push({face:ground.key,chart:ground.chart,groundCuts:cuts});
-  const root=result.find(b=>b.face===anchor.key);
-  if (!root) return [];
-  const align=new DOMMatrix(anchor.chart).multiply(new DOMMatrix(root.chart).inverse());
-  const orient=(m:Matrix)=>values(align.multiply(new DOMMatrix(m)));
-  const visible=new Set(houses.flat().filter(f=>f.visible).map(f=>f.key));
-  return result.sort((a,b)=>Number(b===root)-Number(a===root) || Number(visible.has(b.face))-Number(visible.has(a.face)))
-    .map(b=>({...b,chart:orient(b.chart),patches:b.patches?.map(p=>({...p,chart:orient(p.chart)}))}));
+  const footprints:World[][]=[];
+  for (const house of houses) {
+    footprints.push(house.filter(f=>f.part==="wall").map(f=>f.vertices[0].world));
+    for (const f of house) {
+      const uv=f.uv.map((p):P=>[p.x,p.y]);
+      add(f.key,uv,f.vertices.map(v=>v.world),f.chart,earcut(uv.flat()));
+    }
+  }
+  // The field is a generation tool. Continue the floor as far as the sheet
+  // can reach, even with an empty field. Holes connect to real wall bases.
+  const corners=[...footprints.flat(),...anchor.vertices.map(v=>v.world)];
+  const margin=range/32+2;
+  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+  for (const [x,y] of corners) {left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);}
+  const outer:World[]=[[left-margin,top-margin,0],[right+margin,top-margin,0],[right+margin,bottom+margin,0],[left-margin,bottom+margin,0]];
+  const world=outer.slice(),holes:number[]=[];
+  for (const ring of footprints) if (ring.length>=3) {holes.push(world.length);world.push(...ring);}
+  const floorUV=world.map(([x,y]):P=>[x*32,y*32]);
+  add("ground",floorUV,world,[32,0,0,32,0,0],earcut(floorUV.flat(),holes));
+
+  const starts=triangles.filter(t=>t.face===anchor.key);
+  if (!starts.length) return [];
+  const center=(tri:Triangle):P=>[tri.uv.reduce((s,p)=>s+p[0]/3,0),tri.uv.reduce((s,p)=>s+p[1]/3,0)];
+  const defaultPoint=anchor.vertices.reduce((p,v)=>({x:p.x+v.x/anchor.vertices.length,y:p.y+v.y/anchor.vertices.length}),{x:0,y:0});
+  const contact=at??defaultPoint, localContact=apply(multiply(anchor.chart,inverse(anchor.screen)),[contact.x,contact.y]);
+  const wanted=localContact.every(Number.isFinite) ? localContact : center(starts[0]);
+  let start=starts[0],origin=center(start),best=Infinity;
+  for (const tri of starts) {
+    const vertices=tri.uv;
+    if (vertices.every((a,i)=>cross(a,vertices[(i+1)%3],wanted)>=-1e-8)) {start=tri;origin=wanted;break;}
+    for (let i=0;i<3;i++) {
+      const q=nearest(wanted,vertices[i],vertices[(i+1)%3]),d=distance(q,wanted);
+      if (d<best) {start=tri;origin=q;best=d;}
+    }
+  }
+  origin=mix(origin,center(start),1e-8);
+  const output=new Map<string,Binding>();
+  // Each outgoing edge admits a disjoint angular interval from the anchor.
+  // Only material that actually passes through that edge reaches the neighbor.
+  type Visit={tri:Triangle;transform:Matrix;window?:Window;entry?:number;parent?:Visit};
+  const queue:Visit[]=[{tri:start,transform:identity}];
+  for (let n=0;n<queue.length;n++) {
+    const visit=queue[n],{tri,transform,window}=visit;
+    const face=tri.uv.map(p=>apply(transform,p));
+    const sides=window ? [(p:P)=>cross(origin,window[0],p),(p:P)=>cross(origin,p,window[1])] : [];
+    let visible=face;
+    for (const side of sides) visible=halfPlane(visible,side);
+    if (visible.length<3 || Math.abs(area(visible))<1e-7) continue;
+    if (tri.face!=="ground" || ground) {
+      const chart=multiply(transform,tri.chart),local=inverse(chart);
+      const binding=output.get(tri.face) ?? {face:tri.face,chart,patches:[]};
+      binding.patches!.push({chart,polygon:visible.map(p=>apply(local,p))});
+      output.set(tri.face,binding);
+    }
+    for (let i=0;i<3;i++) {
+      const next=tri.adjacent[i];
+      if (!next || i===visit.entry) continue;
+      const a=face[i],b=face[(i+1)%3];
+      if (cross(a,b,origin)<=1e-8) continue;
+      let lo=0,hi=1;
+      for (const side of sides) {
+        const da=side(a),db=side(b);
+        if (da<0 && db<0) {hi=0;break;}
+        if (da<0) lo=Math.max(lo,da/(da-db));
+        if (db<0) hi=Math.min(hi,da/(da-db));
+      }
+      if (hi-lo<1e-9) continue;
+      const p=mix(a,b,lo),q=mix(a,b,hi);
+      if (distance(origin,nearest(origin,p,q))>range) continue;
+      // When a strip closes around a solid it has met its earlier course.
+      let ancestor:Visit|undefined=visit;
+      while (ancestor && ancestor.tri!==next.triangle) ancestor=ancestor.parent;
+      if (ancestor) continue;
+      const uv=next.triangle.uv,j=next.edge;
+      queue.push({tri:next.triangle,entry:j,parent:visit,window:[p,q],
+        transform:hingeTransform(uv[j],uv[(j+1)%3],b,a)});
+    }
+  }
+  return [...output.values()];
 }

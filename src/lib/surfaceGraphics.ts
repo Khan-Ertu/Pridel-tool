@@ -21,6 +21,7 @@ export interface Binding {
   groundCuts?:[number,number][][];
 }
 export interface Graphic {
+  pose?:{x:number;y:number;z:number;face:string;chart:Matrix};
   scope?: "city" | "house";
   ground?: boolean;
   hingeAt?:Point;
@@ -259,7 +260,7 @@ export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
   if (!root || !saved) return g;
   const scope=g.scope??"house",ground=g.ground ? scene.find(f=>f.part==="ground") : undefined;
   const at=g.hingeAt && root.key===g.anchor ? matrix(root.screen).transformPoint(g.hingeAt) : undefined;
-  const net=drapeBindings(stickerHouses(scene,scope,root),ground,root,at);
+  const net=drapeBindings(stickerHouses(scene,scope,root),ground,root,at,foldRange(g));
   const current=net.find(b=>b.face===root.key);
   if (!current) return g;
   const from=matrix(current.chart),to=matrix(saved.chart);
@@ -268,6 +269,14 @@ export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
   const orient=(m:Matrix)=>coefficients(align.multiply(matrix(m)));
   return {...g,anchor:root.key,bindings:net.map(b=>({...b,chart:orient(b.chart),
     patches:b.patches?.map(p=>({...p,chart:orient(p.chart)}))}))};
+}
+
+export function foldRange(g:Graphic) {
+  const anchor=g.bindings.find(b=>b.face===g.anchor);
+  const p=anchor && g.hingeAt ? matrix(anchor.chart).transformPoint(g.hingeAt) :
+    {x:anchor?.chart[4]??0,y:anchor?.chart[5]??0};
+  const radius=Math.hypot(g.x-p.x,g.y-p.y)+g.width*Math.hypot(1+Math.abs(g.taper),1/g.art.aspect)+64;
+  return 2**Math.ceil(Math.log2(radius));
 }
 
 export const chartToScreen = (face: Surface, binding: Binding) => matrix(face.screen).multiply(matrix(binding.chart).inverse());
@@ -314,6 +323,8 @@ export function readGraphics(value: unknown): Graphic[] {
     (g.reach===undefined || Number.isSafeInteger(g.reach) && g.reach>=1) &&
     (g.hingeAt===undefined || Number.isFinite(g.hingeAt?.x) && Number.isFinite(g.hingeAt?.y)) &&
     (g.pins===undefined || validPins(g.pins)) &&
+    (g.pose===undefined || g.pose && [g.pose.x,g.pose.y,g.pose.z].every(Number.isFinite) &&
+      typeof g.pose.face==="string" && validMatrix(g.pose.chart)) &&
     typeof g.art.name === "string" && Number.isFinite(g.art.aspect) && g.art.aspect > 0 &&
     [g.x, g.y, g.width, g.rotation, g.taper, g.view?.angle, g.view?.tilt].every(Number.isFinite) && g.width > 0 && Math.abs(g.taper) <= .85 &&
     g.view.tilt >= .5 && g.view.tilt <= 5 && Array.isArray(g.bindings) && g.bindings.some(b => b.face === g.anchor) &&

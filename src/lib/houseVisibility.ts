@@ -45,6 +45,34 @@ function projectedFace(face: Surface) {
 type ProjectedFace = NonNullable<ReturnType<typeof projectedFace>>;
 type Cover = {front: Surface; paths: Paths};
 
+// A freely rotated sticker can pass through a wall. Compare both planes
+// throughout their intersection, including where the depth order changes.
+export function visibleSticker(face:Surface, buildings:Surface[]):Ring[] {
+  const sheet=projectedFace(face);
+  if (!sheet) return [];
+  const covers:Paths=[];
+  for (const surface of buildings) {
+    const wall=projectedFace(surface);
+    if (!wall || wall.bounds.left>=sheet.bounds.right || wall.bounds.right<=sheet.bounds.left ||
+      wall.bounds.top>=sheet.bounds.bottom || wall.bounds.bottom<=sheet.bounds.top) continue;
+    const delta=(p:ClipperLib.IntPoint)=>wall.depthAt(p)-sheet.depthAt(p)-.001;
+    const nearer:ClipperLib.Path=[];
+    const quad=sheet.paths[0];
+    let a=quad[quad.length-1];
+    for (const b of quad) {
+      const da=delta(a),db=delta(b);
+      if ((da>0)!==(db>0)) {
+        const t=da/(da-db);
+        nearer.push({X:Math.round(a.X+t*(b.X-a.X)),Y:Math.round(a.Y+t*(b.Y-a.Y))});
+      }
+      if (db>0) nearer.push(b);
+      a=b;
+    }
+    if (nearer.length>=3) covers.push(...combine([nearer],wall.paths,ClipperLib.ClipType.ctIntersection));
+  }
+  return (covers.length?combine(sheet.paths,covers,ClipperLib.ClipType.ctDifference):sheet.paths).map(toRing);
+}
+
 export function frontHouseFace(faces:Surface[],point:{x:number;y:number}) {
   const p={X:Math.round(point.x*precision),Y:Math.round(point.y*precision)};
   let hit:Surface|undefined, depth=-Infinity;

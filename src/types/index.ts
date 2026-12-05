@@ -12,6 +12,7 @@ export interface District {
   locked?: boolean;
   drawn?: boolean;
   generation?: string;
+  vacant?: boolean;
   fillColor?: string;
   offset?: { x: number; y: number };
 }

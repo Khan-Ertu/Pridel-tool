@@ -1,6 +1,8 @@
 import { stickerNodes, movablePin, warped, triangles } from "../lib/stickerMesh";
 import { createSurfaceAtlas } from "../lib/surfaceAtlas";
 import { useId, useState } from "react";
+import { initialPose } from "../lib/stickerPose";
+import { clipToContact } from "../lib/drapeSheet";
 import {
   artTransform, chartToScreen, coordinates, svgMatrix, type Artwork, type Graphic,
   type MappingMode, type Surface
@@ -31,7 +33,7 @@ function warpedTiles(g:Graphic) {
   });
 }
 
-function MeshOverlay({graphic:g,chart,start}:{graphic:Graphic;chart:DOMMatrix;start:StartGrip}) {
+export function MeshOverlay({graphic:g,chart,start}:{graphic:Graphic;chart:DOMMatrix;start:StartGrip}) {
   const transform=chart.multiply(artTransform(g));
   const points=meshVertices(g).map(p=>transform.transformPoint(p));
   const lines=triangles.map(t=>"M"+t.map(i=>points[i].x+","+points[i].y).join("L")+"Z").join(" ");
@@ -57,12 +59,22 @@ function seamUnderprint(poly:number[][],later:{polygon:number[][]}[],screen:DOMM
   const strips:string[]=[];
   for (let i=0;i<poly.length;i++) {
     const a=poly[i],b=poly[(i+1)%poly.length];
-    if (!later.some(({polygon})=>[a,b].every(v=>polygon.some(p=>p[0]===v[0] && p[1]===v[1])))) continue;
+    const ux=b[0]-a[0],uy=b[1]-a[1],norm=ux*ux+uy*uy;
+    if(norm<1e-16)continue;
     const p=screen.transformPoint({x:a[0],y:a[1]}),q=screen.transformPoint({x:b[0],y:b[1]});
     const dx=q.x-p.x,dy=q.y-p.y,length=Math.hypot(dx,dy);
     if (length<.001) continue;
     const x=-dy/length,y=dx/length;
-    strips.push([[p.x+x,p.y+y],[p.x-x,p.y-y],[q.x-x,q.y-y],[q.x+x,q.y+y]].join(" "));
+    const parallel=(v:number[])=>Math.abs(ux*(v[1]-a[1])-uy*(v[0]-a[0]))<1e-8*Math.sqrt(norm);
+    const along=(v:number[])=>((v[0]-a[0])*ux+(v[1]-a[1])*uy)/norm;
+    for (const {polygon} of later) for(let j=0;j<polygon.length;j++) {
+      const c=polygon[j],d=polygon[(j+1)%polygon.length];
+      if(!parallel(c) || !parallel(d))continue;
+      const lo=Math.max(0,along(d)),hi=Math.min(1,along(c));
+      if(hi-lo<1e-8)continue;
+      const l=p.x+lo*dx,t=p.y+lo*dy,r=p.x+hi*dx,v=p.y+hi*dy;
+      strips.push([[l+x,t+y],[l-x,t-y],[r-x,v-y],[r+x,v+y]].join(" "));
+    }
   }
   return strips;
 }
@@ -70,6 +82,7 @@ function seamUnderprint(poly:number[][],later:{polygon:number[][]}[],screen:DOMM
 export function SurfacePrint({ face, graphics, start, meshId, frameId }: { face: Surface; graphics: Graphic[]; meshId?:string; frameId?:string; start?: StartGrip }) {
   const faceClip = useId();
   const targets = graphics.flatMap(g => {
+    if(g.pose)return [];
     const index = g.bindings.findIndex(b => b.face === face.key);
     return index < 0 || (g.reach!==undefined && index>=g.reach) ? [] : [{ g, binding: g.bindings[index], index }];
   });
@@ -99,7 +112,9 @@ export function SurfacePrint({ face, graphics, start, meshId, frameId }: { face:
         });
         const claim=createSurfaceAtlas();
         if (binding.groundCuts?.length) claim(binding.groundCuts.map(r=>[r]));
-        const free=claim([[quad]]) ?? [quad];
+        const contact=patch.polygon ? clipToContact(quad,patch.polygon) : quad;
+        if(!contact.length)return null;
+        const free=claim([[contact]]) ?? [contact];
         if (!free.length) return null;
         const screen=new DOMMatrix(face.screen);
         groundPath=free.map(ring=>"M"+ring.map(([x,y])=>{const p=screen.transformPoint({x,y});return p.x+","+p.y;}).join("L")+"Z").join(" ");
@@ -136,7 +151,8 @@ export function GraphicGizmo({ graphic: g, face, start, override }: { graphic: G
   </g>;
 }
 
-export function GraphicPanel({ showMesh,setShowMesh,mode, setMode, cityScope, setCityScope, includeGround, setIncludeGround, applyCity, reproject, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+export function GraphicPanel({ lay,showMesh,setShowMesh,mode, setMode, cityScope, setCityScope, includeGround, setIncludeGround, applyCity, reproject, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+  lay:()=>void;
   showMesh:boolean; setShowMesh:(on:boolean)=>void;
   includeGround:boolean; setIncludeGround:(on:boolean)=>void; reproject:()=>void; hasHouses: boolean;
   cityScope: boolean; setCityScope: (city: boolean) => void; applyCity: (art: Artwork) => void;
@@ -180,6 +196,14 @@ export function GraphicPanel({ showMesh,setShowMesh,mode, setMode, cityScope, se
       <option value="" disabled>Выберите объект</option>
       {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {stickerCity(g) ? "Весь город" : "Один дом"} · {modes[stickerMode(g)]}</option>)}</select></label>}
     {selected && !pending && <fieldset><legend>{modes[stickerMode(selected)]}</legend>
+      <h4>Вращение в пространстве</h4>
+      <p>Поверните лист кольцами на сцене или задайте углы. Затем уложите его на поверхность.</p>
+      {(["x","y","z"] as const).map(axis=><label key={axis} className="flow-range">Ось {axis.toUpperCase()} <output>{Math.round(selected.pose?.[axis]??0)}°</output>
+        <input aria-label={"Поворот "+axis.toUpperCase()} type="range" min="-180" max="180" step="1" value={selected.pose?.[axis]??0}
+          onPointerDown={undoStart} onKeyDown={e=>{if(!e.repeat)undoStart()}}
+          onChange={e=>edit({pose:{...(selected.pose??initialPose(selected)),[axis]:Number(e.target.value)}})}/></label>)}
+      <button onClick={()=>{undoStart();if(selected.pose)lay();else edit({pose:initialPose(selected)})}}>
+        {selected.pose?"Уложить на поверхность":"Показать кольца вращения"}</button>
       {stickerMode(selected)==="wrap" && <label className="flow-range">Охват поверхностей
         <output>{Math.min(selected.reach??Infinity,selected.bindings.length)} / {selected.bindings.length}</output>
         <input type="range" min={1} max={selected.bindings.length} step={1} value={Math.min(selected.reach??Infinity,selected.bindings.length)}

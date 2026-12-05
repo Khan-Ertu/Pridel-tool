@@ -13,7 +13,7 @@ export function compositionSvg(layers: SVGGElement[], houses:SVGGElement, atoms:
   }
   // Shared artboard for all three layer exports. Bounds ignore invisible
   // margins inside imported SVGs and decal geometry clipped at the facade.
-  for (const face of houses.querySelectorAll<SVGGraphicsElement>("polygon[data-part], [data-ground-bounds]")) {
+  for (const face of houses.querySelectorAll<SVGGraphicsElement>("polygon[data-part], [data-ground-bounds], [data-art-bounds]")) {
     const box=face.getBBox();
     include(box.x,box.y); include(box.x+box.width,box.y+box.height);
   }

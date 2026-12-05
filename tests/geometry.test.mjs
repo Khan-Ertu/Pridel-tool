@@ -2,7 +2,6 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 import polygonClipping from "polygon-clipping";
-import earcut from "earcut";
 
 // Load the same TypeScript geometry modules as the editor, without a DOM.
 const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false } });
@@ -10,10 +9,11 @@ after(() => vite.close());
 const { layoutBuildings } = await vite.ssrLoadModule("/src/lib/buildingContacts.ts");
 const { createSurfaceAtlas } = await vite.ssrLoadModule("/src/lib/surfaceAtlas.ts");
 const { stickerNodes, movePin, validPins } = await vite.ssrLoadModule("/src/lib/stickerMesh.ts");
-const { orderHouses,frontHouseFace } = await vite.ssrLoadModule("/src/lib/houseVisibility.ts");
-const { surfaceMesh } = await vite.ssrLoadModule("/src/lib/surfaceGraphics.ts");
+const { orderHouses,frontHouseFace,visibleSticker } = await vite.ssrLoadModule("/src/lib/houseVisibility.ts");
+const { rotateWorld, turnOnAxis } = await vite.ssrLoadModule("/src/lib/stickerPose.ts");
+const { surfaceMesh,groundSurface } = await vite.ssrLoadModule("/src/lib/surfaceGraphics.ts");
 const { simpleFootprint,freeFootprints } = await vite.ssrLoadModule("/src/lib/footprint.ts");
-const { eaveCoordinates } = await vite.ssrLoadModule("/src/lib/drapeSheet.ts");
+const { drapeBindings } = await vite.ssrLoadModule("/src/lib/drapeSheet.ts");
 
 const rect = (x, y, w, h) => [[x,y], [x+w,y], [x+w,y+h], [x,y+h]];
 const area = ring => Math.abs(ring.reduce((sum, p, i) => {
@@ -57,19 +57,50 @@ test("a pen can enclose a concave lot, and generation excludes a pinned island",
   }
 });
 
-test("roof and wall regions partition the sticker up to the shared ground boundary", () => {
-  for (const base of [rect(0,0,8,6),[[0,0],[8,0],[8,1],[1,1],[1,8],[0,8]]]) {
-    for (const height of [.5,3,15]) {
-      const top=eaveCoordinates(base,height,earcut(base.flat()));
-      const faces=[top,...base.map((p,i)=>{
-        const j=(i+1)%base.length;return [p,base[j],top[j],top[i]];
-      })];
-      assert.ok(faces.every(r=>area(r)>0));
-      assert.ok(Math.abs(faces.reduce((s,r)=>s+area(r),0)-area(base))<1e-8);
-      for (const [i,f] of faces.entries()) for (const g of faces.slice(i+1))
-        assert.deepEqual(polygonClipping.intersection([f],[g]),[]);
+test("the sheet pays the full wall height before its overhang reaches the ground", () => {
+  const view={angle:0,tilt:1}, faces=surfaceMesh("A",rect(-2,-2,4,4),3,[0,0],0,[1,2],0,1);
+  const roof=faces.at(-1), ground=groundSurface([],view);
+  const at={x:0,y:-120};
+  const sheet=drapeBindings([faces],ground,roof,at,512);
+  const all=[...faces,ground];
+  function materialAt(faceName,local) {
+    const face=sheet.find(b=>b.face===faceName);
+    const patch=face.patches.find(p=>p.polygon.every(([x,y],i)=>{
+      const [u,v]=p.polygon[(i+1)%p.polygon.length];
+      return (u-x)*(local[1]-y)-(v-y)*(local[0]-x)>=-1e-8;
+    }));
+    assert.ok(patch,"uncovered "+faceName);
+    const [a,b,c,d,e,f]=patch.chart;
+    return [a*local[0]+c*local[1]+e,b*local[0]+d*local[1]+f];
+  }
+  for(const binding of sheet) for(const patch of binding.patches) {
+    const original=all.find(f=>f.key===binding.face).chart;
+    for (const [x,y] of [[1,0],[0,1],[1,1]]) {
+      const length=m=>Math.hypot(m[0]*x+m[2]*y,m[1]*x+m[3]*y);
+      assert.ok(Math.abs(length(original)-length(patch.chart))<1e-6);
     }
   }
+  const floor=materialAt("ground",[.2,3]);
+  assert.ok(Math.abs(floor[0]-6.4)<1e-6 && Math.abs(floor[1]-192)<1e-6);
+  assert.ok(!drapeBindings([faces],undefined,roof,at).some(b=>b.face==="ground"));
+});
+
+test("world rotation preserves length and a wall covers only the part behind it", () => {
+  for (const axis of ["x","y","z"]) {
+    const vector=[2,3,5],rotated=rotateWorld(vector,{x:0,y:0,z:0,[axis]:90});
+    assert.ok(Math.abs(Math.hypot(...rotated)-Math.hypot(...vector))<1e-10);
+    assert.ok(Math.abs(rotated["xyz".indexOf(axis)]-vector["xyz".indexOf(axis)])<1e-10);
+    assert.notDeepEqual(rotated,vector);
+    const initial={x:22,y:-34,z:17};
+    const expected=rotateWorld(rotateWorld(vector,initial),{x:0,y:0,z:0,[axis]:38});
+    const composed=rotateWorld(vector,turnOnAxis(initial,axis,38));
+    assert.ok(composed.every((value,i)=>Math.abs(value-expected[i])<1e-10));
+  }
+  const face=fn=>({visible:true,vertices:rect(0,0,10,10).map(([x,y])=>({x,y,depth:fn(x)}))});
+  const rings=visibleSticker(face(x=>x-5),[face(()=>0)]);
+  assert.equal(rings.length,1);
+  assert.ok(Math.abs(area(rings[0])-50)<.02);
+  assert.ok(rings[0].every(([x])=>x>=4.998));
 });
 
 test("resizing preserves the edited house and separates a chain of neighbouring walls", () => {
