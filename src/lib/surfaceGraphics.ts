@@ -1,20 +1,22 @@
 import polygonClipping from "polygon-clipping";
-import { project } from "./iso";
+import { project, unproject } from "./iso";
 
 type Pair = [number, number];
 type Matrix = [number, number, number, number, number, number];
 type Vertex = ReturnType<typeof project>;
 type Point = { x: number; y: number };
-export type MappingMode = "decal" | "wrap" | "anamorphic";
+export type MappingMode = "wrap" | "anamorphic";
 export interface Artwork { name: string; src: string; aspect: number }
 export interface Surface {
-  key: string; house: string; part: "wall" | "roof"; visible: boolean;
-  vertices: Vertex[]; uv: Point[]; screen: Matrix; chart: Matrix; perimeter: number;
+  key: string; house: string; part: "wall" | "roof" | "ground";
+  groundRings?: Pair[][][]; visible: boolean;
+  vertices: Vertex[]; uv: Point[]; screen: Matrix; chart: Matrix;
 }
 interface Binding { face: string; chart: Matrix; region?: string }
 export interface Graphic {
-  scope?: "city";
-  id: string; art: Artwork; mode: MappingMode; anchor: string; bindings: Binding[];
+  scope?: "city" | "house";
+  ground?: boolean;
+  id: string; art: Artwork; mode: MappingMode | "decal"; anchor: string; bindings: Binding[];
   x: number; y: number; width: number; rotation: number; taper: number;
   view: { angle: number; tilt: number };
 }
@@ -35,7 +37,6 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
     const [u, v] = polygon[(i + 1) % polygon.length];
     return Math.hypot(x - u, y - v) * 32;
   });
-  const perimeter = lengths.reduce((a, b) => a + b, 0);
   let distance = 0;
   const walls: Surface[] = polygon.map((_, i) => {
     const j = (i + 1) % polygon.length;
@@ -45,7 +46,7 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
       vertices: [bottom[i], bottom[j], top[j], top[i]], screen: basis(top[j], top[i], bottom[j]),
       uv: [{ x: lengths[i] - distance, y: height * 32 }, { x: -distance, y: height * 32 },
         { x: -distance, y: 0 }, { x: lengths[i] - distance, y: 0 }],
-      chart: [lengths[i], 0, 0, height * 32, -distance, 0], perimeter
+      chart: [lengths[i], 0, 0, height * 32, -distance, 0]
     };
   });
   if (!rise) {
@@ -57,7 +58,7 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
       if (Math.abs(area(basis(uv(a), uv(b), uv(polygon[i])))) > Math.abs(area(basis(uv(a), uv(b), uv(polygon[k]))))) k = i;
     walls.push({
       key: house + "/roof", house, part: "roof", visible: true, vertices: top, uv: polygon.map(uv),
-      screen: basis(top[0], top[1], top[k]), chart: basis(uv(a), uv(b), uv(polygon[k])), perimeter: 0
+      screen: basis(top[0], top[1], top[k]), chart: basis(uv(a), uv(b), uv(polygon[k]))
     });
   } else {
     polygon.forEach(([x, y], i) => {
@@ -71,7 +72,7 @@ export function surfaceMesh(house: string, polygon: Pair[], height: number, peak
       walls.push({
         key: house + "/slope/" + i, house, part: "roof", visible: area(screen) > 1e-6,
         vertices: [top[i], top[j], apex], uv: [{ x: 0, y: 0 }, { x: len * 32, y: 0 }, peakUV],
-        screen, chart: [len * 32, 0, peakUV.x, peakUV.y, 0, 0], perimeter: 0
+        screen, chart: [len * 32, 0, peakUV.x, peakUV.y, 0, 0]
       });
     });
   }
@@ -87,14 +88,7 @@ function joinEdge(a: Point, b: Point, targetA: Point, targetB: Point) {
   return new DOMMatrix([c, s, -s, c, targetA.x - c*a.x + s*a.y, targetA.y - s*a.x - c*a.y]);
 }
 
-// Only the placement face is serialized for decals. Rebuild its connected net
-// from the current mesh so saved decals and newly placed decals behave alike.
-export function resolveDecal(graphic: Graphic, scene: Surface[]): Graphic {
-  if (graphic.mode !== "decal" || graphic.scope === "city") return graphic;
-  const anchor = scene.find(face => face.key === graphic.anchor);
-  const saved = graphic.bindings.find(b => b.face === graphic.anchor);
-  if (!anchor || !saved) return graphic;
-  const house = scene.filter(face => face.house === anchor.house);
+function unfold(anchor:Surface, house:Surface[], saved:Binding):Binding[] {
   const anchorToSaved = matrix(saved.chart).multiply(matrix(anchor.chart).inverse());
   const transforms = new Map<Surface, DOMMatrix>([[anchor, new DOMMatrix()]]);
   const queue = [anchor];
@@ -123,7 +117,7 @@ export function resolveDecal(graphic: Graphic, scene: Surface[]): Graphic {
   }
   const bindings = Array.from(transforms, ([face, transform]) => face === anchor ? saved :
     { face: face.key, chart: coefficients(anchorToSaved.multiply(transform).multiply(matrix(face.chart))) });
-  return { ...graphic, bindings };
+  return bindings;
 }
 
 function visibleBindings(scene: Surface[]): Binding[] {
@@ -147,47 +141,108 @@ function visibleBindings(scene: Surface[]): Binding[] {
   return result;
 }
 
-export function projectCityDecal(art: Artwork, scene: Surface[], view: Graphic["view"]): Graphic {
-  const bindings = visibleBindings(scene);
-  if (!bindings.length) throw Error("Добавьте дом для проекции.");
-  const bounds = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
-  for (const face of scene) {
-    if (!face.visible) continue;
-    for (const p of face.vertices) {
-      bounds.left = Math.min(bounds.left, p.x); bounds.right = Math.max(bounds.right, p.x);
-      bounds.top = Math.min(bounds.top, p.y); bounds.bottom = Math.max(bounds.bottom, p.y);
-    }
+export function groundSurface(floor:Pair[][][], view:Graphic["view"]):Surface {
+  const at=(x:number,y:number)=>project(x,y,0,view.angle,view.tilt);
+  const groundRings=floor.map(poly=>poly.map(ring=>ring.map(([x,y]):Pair=>{
+    const p=at(x,y); return [p.x,p.y];
+  })));
+  const corners=floor.flat(2);
+  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+  for (const [x,y] of corners) {
+    left=Math.min(left,x); right=Math.max(right,x); top=Math.min(top,y); bottom=Math.max(bottom,y);
   }
-  return { id: crypto.randomUUID(), mode: "decal", scope: "city", art, view, bindings, anchor: bindings[0].face,
-    x: (bounds.left + bounds.right)/2, y: (bounds.top + bounds.bottom)/2,
-    width: Math.max(bounds.right - bounds.left, (bounds.bottom - bounds.top)*art.aspect), rotation: 0, taper: 0 };
+  return {key:"ground",house:"",part:"ground",visible:true,groundRings,
+    vertices:[at(left,top),at(right,top),at(right,bottom),at(left,bottom)], uv:[],
+    screen:basis(at(0,0),at(1,0),at(0,1)),chart:[32,0,0,32,0,0]};
 }
 
-export function placeGraphic(art: Artwork, mode: MappingMode, face: Surface, at: Point,
-  scene: Surface[], view: Graphic["view"]): Graphic {
-  if (mode === "wrap" && face.part !== "wall") throw Error("Для огибания угла выберите стену.");
-  const local = coordinates(matrix(face.screen).inverse(), at);
-  let bindings: Binding[];
-  if (mode === "anamorphic") bindings = visibleBindings(scene);
-  else if (mode === "wrap") {
-    const origin = face.chart[4] + face.chart[0] * local.x;
-    bindings = scene.filter(s => s.house === face.house && s.part === "wall").map(s => {
-      const chart: Matrix = [...s.chart];
-      chart[4] += Math.round((origin - chart[4] - chart[0] / 2) / face.perimeter) * face.perimeter;
-      return { face: s.key, chart };
-    });
-  } else bindings = [{ face: face.key, chart: face.chart }];
-  const anchor = bindings.find(b => b.face === face.key);
-  if (!anchor) throw Error("Выберите видимую поверхность здания.");
-  const center = coordinates(matrix(anchor.chart), local);
-  const screenToChart = matrix(anchor.chart).multiply(matrix(face.screen).inverse());
-  const extent = mode === "anamorphic" ? scene.filter(s => s.visible).flatMap(s => s.vertices) :
-    face.vertices.map(p => coordinates(screenToChart, p));
-  const xs = extent.map(p => p.x), ys = extent.map(p => p.y);
-  const span = Math.min(Math.max(...xs) - Math.min(...xs), (Math.max(...ys) - Math.min(...ys)) * art.aspect);
-  const fraction = mode === "anamorphic" ? .5 : mode === "wrap" ? 1.25 : .8;
-  const width = Math.max(1, Math.min(1000, span * fraction));
-  return { id: crypto.randomUUID(), art, mode, anchor: face.key, bindings, x: center.x, y: center.y, width, rotation: 0, taper: 0, view };
+// The ground and each building share a physical edge. Align the unfolded
+// wall at that hinge with the floor plan to obtain one city-wide texture.
+function floorToNet(wall:Surface,binding:Binding,view:Graphic["view"]) {
+  const net=matrix(binding.chart).multiply(matrix(wall.chart).inverse());
+  const base=wall.vertices.slice(0,2).map(p=>{
+    const world=unproject(p.x,p.y,view.angle,view.tilt);
+    return {x:world.x*32,y:world.y*32};
+  });
+  return joinEdge(base[0],base[1],coordinates(net,wall.uv[0]),coordinates(net,wall.uv[1]));
+}
+
+function widestWall(house:Surface[]) {
+  return house.filter(f=>f.part==="wall").sort((a,b)=>
+    Number(b.visible)-Number(a.visible) || Math.abs(b.screen[0])-Math.abs(a.screen[0]))[0];
+}
+
+export function placeSticker(art:Artwork,mode:MappingMode,scope:"city"|"house",includeGround:boolean,
+  scene:Surface[],view:Graphic["view"], hit?:{face:Surface;at:Point}):Graphic {
+  const ground=includeGround ? scene.find(f=>f.part==="ground") : undefined;
+  const houses=new Map<string,Surface[]>();
+  for (const face of scene) {
+    if (face.part==="ground" || (scope==="house" && face.house!==hit?.face.house)) continue;
+    const group=houses.get(face.house) ?? [];
+    group.push(face); houses.set(face.house,group);
+  }
+  let bindings:Binding[]=[];
+  if (mode==="anamorphic") {
+    bindings=visibleBindings(scene.filter(f=>f.part!=="ground" || includeGround))
+      .filter(b=>b.face==="ground" || scope==="city" || houses.get(hit!.face.house)?.some(f=>f.key===b.face));
+  } else {
+    let groundChart=ground && matrix(ground.chart);
+    for (const faces of houses.values()) {
+      const anchor=scope==="house" ? hit!.face : widestWall(faces);
+      const net=unfold(anchor,faces,{face:anchor.key,chart:anchor.chart});
+      const wall=anchor.part==="wall" ? anchor : widestWall(faces);
+      const hinge=net.find(b=>b.face===wall.key)!;
+      const toNet=floorToNet(wall,hinge,view);
+      if (scope==="city") {
+        const toFloor=toNet.inverse();
+        bindings.push(...net.map(b=>({...b,chart:coefficients(toFloor.multiply(matrix(b.chart)))})));
+      } else {
+        bindings.push(...net);
+        if (ground) groundChart=toNet.multiply(matrix(ground.chart));
+      }
+    }
+    if (ground && groundChart) bindings.push({face:ground.key,chart:coefficients(groundChart)});
+  }
+  const byKey=new Map(scene.map(f=>[f.key,f]));
+  const anchorKey=scope==="house" ? hit?.face.key : bindings.find(b=>{
+    const f=byKey.get(b.face)!; return f.part!=="ground" && f.visible && Math.abs(area(f.screen))>1e-6;
+  })?.face ?? ground?.key;
+  const anchor=bindings.find(b=>b.face===anchorKey);
+  if (!anchor) throw Error("Выберите видимую стену или крышу для наклейки.");
+  let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+  for (const binding of bindings) {
+    const f=byKey.get(binding.face)!;
+    if (scope==="house" && f!==hit?.face) continue;
+    let points:Point[];
+    if (mode==="anamorphic") points=f.vertices;
+    else if (f.part==="ground") {
+      const toChart=matrix(binding.chart).multiply(matrix(f.screen).inverse());
+      points=f.vertices.map(p=>coordinates(toChart,p));
+    } else {
+      const toChart=matrix(binding.chart).multiply(matrix(f.chart).inverse());
+      points=f.uv.map(p=>coordinates(toChart,p));
+    }
+    for (const p of points) {
+      left=Math.min(left,p.x); right=Math.max(right,p.x); top=Math.min(top,p.y); bottom=Math.max(bottom,p.y);
+    }
+  }
+  const center=scope==="house" && hit
+    ? coordinates(matrix(anchor.chart).multiply(matrix(hit.face.screen).inverse()),hit.at)
+    : {x:(left+right)/2,y:(top+bottom)/2};
+  const width=scope==="city" ? Math.max(right-left,(bottom-top)*art.aspect)
+    : Math.min(right-left,(bottom-top)*art.aspect)*1.25;
+  return {id:crypto.randomUUID(),mode,scope,ground:!!ground,art,view,bindings,anchor:anchor.face,
+    x:center.x,y:center.y,width:Math.max(1,width),rotation:0,taper:0};
+}
+
+// Legacy house stickers stored only their anchor, or a strip of wall charts.
+// Extend the old net onto the roof without moving the original wall artwork.
+export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
+  if (g.scope || g.mode==="anamorphic") return g;
+  const anchor=scene.find(f=>f.key===g.anchor), saved=g.bindings.find(b=>b.face===g.anchor);
+  if (!anchor || !saved) return g;
+  const net=unfold(anchor,scene.filter(f=>f.house===anchor.house),saved);
+  return {...g,bindings:net.map(b=>g.bindings.find(old=>old.face===b.face) ?? b)};
 }
 
 export const chartToScreen = (face: Surface, binding: Binding) => matrix(face.screen).multiply(matrix(binding.chart).inverse());
@@ -195,6 +250,22 @@ export const artTransform = (g: Graphic) => new DOMMatrix().translate(g.x, g.y).
   .scale(g.width, g.width / g.art.aspect);
 
 export async function importArtwork(file: File): Promise<Artwork> {
+  if (/^image\/(png|jpeg|webp)$/i.test(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name)) {
+    const data=await new Promise<string>((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onload=()=>resolve(String(reader.result)); reader.onerror=()=>reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    const image=new Image(); image.src=data; await image.decode();
+    let src=data;
+    if (!/^data:image\/(png|jpeg);base64,/i.test(src)) {
+      // Keep the asset self-contained in a format also supported by PDFKit.
+      const canvas=document.createElement("canvas");
+      canvas.width=image.naturalWidth; canvas.height=image.naturalHeight;
+      canvas.getContext("2d")!.drawImage(image,0,0); src=canvas.toDataURL("image/png");
+    }
+    return {src,name:file.name,aspect:image.naturalWidth/image.naturalHeight};
+  }
   const doc = new DOMParser().parseFromString(await file.text(), "image/svg+xml");
   const root = doc.documentElement;
   if (root.localName !== "svg" || root.namespaceURI !== "http://www.w3.org/2000/svg" || doc.querySelector("parsererror"))
@@ -212,8 +283,8 @@ export function readGraphics(value: unknown): Graphic[] {
   if (value === undefined) return [];
   const validMatrix = (m: unknown): m is Matrix => Array.isArray(m) && m.length === 6 && m.every(Number.isFinite) && Math.abs(area(m as Matrix)) > 1e-9;
   if (!Array.isArray(value) || !value.every((g: Graphic) => g && typeof g.id === "string" && /^[\w-]+$/.test(g.id) &&
-    ["decal", "wrap", "anamorphic"].includes(g.mode) && (g.scope === undefined || (g.scope === "city" && g.mode === "decal")) &&
-    g.art?.src?.startsWith("data:image/svg+xml;charset=utf-8,") &&
+    ["decal", "wrap", "anamorphic"].includes(g.mode) && (g.scope === undefined || g.scope === "city" || g.scope === "house") &&
+    typeof g.art?.src==="string" && /^(data:image\/svg\+xml;charset=utf-8,|data:image\/(png|jpeg);base64,)/i.test(g.art.src) &&
     typeof g.art.name === "string" && Number.isFinite(g.art.aspect) && g.art.aspect > 0 &&
     [g.x, g.y, g.width, g.rotation, g.taper, g.view?.angle, g.view?.tilt].every(Number.isFinite) && g.width > 0 && Math.abs(g.taper) <= .85 &&
     g.view.tilt >= .5 && g.view.tilt <= 5 && Array.isArray(g.bindings) && g.bindings.some(b => b.face === g.anchor) &&

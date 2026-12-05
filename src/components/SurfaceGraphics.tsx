@@ -1,10 +1,13 @@
+import polygonClipping from "polygon-clipping";
 import { useId, useState } from "react";
 import {
   artTransform, chartToScreen, coordinates, svgMatrix, type Artwork, type Graphic,
   type MappingMode, type Surface
 } from "../lib/surfaceGraphics";
 
-export const modes: Record<MappingMode, string> = { decal: "Наклейка", wrap: "Огибание угла", anamorphic: "Анаморфоза" };
+export const modes: Record<MappingMode, string> = { wrap: "Огибание плоскостей", anamorphic: "Анаморфоза" };
+export const stickerMode = (g:Graphic):MappingMode => g.mode==="decal" ? (g.scope==="city" ? "anamorphic" : "wrap") : g.mode;
+export const stickerCity = (g:Graphic) => g.scope==="city" || (!g.scope && g.mode==="anamorphic");
 export type Grip = "move" | "scale" | "rotate";
 export type StartGrip = (e: React.PointerEvent, graphic: Graphic, chart: DOMMatrix, grip: Grip) => void;
 type Point = { x: number; y: number };
@@ -55,13 +58,25 @@ export function SurfacePrint({ face, graphics, start }: { face: Surface; graphic
     {targets.map(({ g, binding, index }) => {
       const id = "print-clip-" + g.id + "-" + index;
       const chart = chartToScreen(face, binding);
+      const transform=chart.multiply(artTransform(g));
+      const print=<use href={"#print-"+g.id} transform={svgMatrix(transform)}/>;
+      let groundPath:string|undefined;
+      if (face.groundRings) {
+        const quad=[[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]].map(([x,y]):[number,number]=>{
+          const p=coordinates(transform,warped(x,y,g.taper)); return [p.x,p.y];
+        });
+        const clipped=polygonClipping.intersection(face.groundRings,[quad]);
+        if (!clipped.length) return null;
+        groundPath=clipped.flatMap(poly=>poly.map(ring=>"M"+ring.join("L")+"Z")).join(" ");
+      }
       return <g key={g.id} data-graphic={g.id} clipPath={binding.region ? "url(#" + id + ")" : undefined}
         pointerEvents={start ? "visiblePainted" : "none"}
         onPointerDown={start ? e => start(e, g, chart, "move") : undefined}>
         {binding.region && <clipPath id={id}>
           <path d={binding.region} clipRule="evenodd" transform={svgMatrix(new DOMMatrix(face.screen))} />
         </clipPath>}
-        <use href={"#print-" + g.id} transform={svgMatrix(chart.multiply(artTransform(g)))} />
+        {groundPath && <clipPath id={id+"-ground"}><path data-ground-bounds="" d={groundPath} clipRule="evenodd"/></clipPath>}
+        {groundPath ? <g clipPath={"url(#"+id+"-ground)"}>{print}</g> : print}
       </g>;
     })}</g>;
 }
@@ -84,9 +99,9 @@ export function GraphicGizmo({ graphic: g, face, start }: { graphic: Graphic; fa
   </g>;
 }
 
-export function GraphicPanel({ mode, setMode, cityScope, setCityScope, applyCity, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
-  hasHouses: boolean;
-  cityScope: boolean; setCityScope: (city: boolean) => void; applyCity: (art: Artwork, replace?: Graphic) => void;
+export function GraphicPanel({ mode, setMode, cityScope, setCityScope, includeGround, setIncludeGround, applyCity, reproject, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+  includeGround:boolean; setIncludeGround:(on:boolean)=>void; reproject:()=>void; hasHouses: boolean;
+  cityScope: boolean; setCityScope: (city: boolean) => void; applyCity: (art: Artwork) => void;
   mode: MappingMode; setMode: (m: MappingMode) => void; pending: Artwork | null; choose: (art: Artwork | null) => void;
   upload: (file: File) => void; error: string; graphics: Graphic[]; selected?: Graphic; select: (id: string) => void;
   edit: (patch: Partial<Graphic>) => void; remove: () => void; restore: () => void; undoStart: () => void;
@@ -106,31 +121,34 @@ export function GraphicPanel({ mode, setMode, cityScope, setCityScope, applyCity
     choose({ name: content, aspect: width / 132, src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(svg)) });
   }
   return <section className="flow-controls surface-panel"><h4>Графика на зданиях</h4>
-    <label>Проекция для размещения<select value={mode} onChange={e => setMode(e.target.value as MappingMode)}>
+    <label>Способ проекции наклейки<select value={mode} onChange={e => setMode(e.target.value as MappingMode)}>
       {Object.entries(modes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label>
-    {mode === "decal" && <label>Область наклейки<select value={cityScope ? "city" : "house"} onChange={e=>setCityScope(e.target.value==="city")}>
-      <option value="house">Один дом</option><option value="city">Весь город</option></select></label>}
-    <label>Загрузить SVG<input type="file" accept=".svg,image/svg+xml" onChange={e => {
+    <p>{mode==="wrap" ? "Рисунок переходит через рёбра между стенами и крышей." :
+      "С этого ракурса фрагменты на видимых поверхностях складываются в одно изображение."}</p>
+    <label>Область наклейки<select value={cityScope ? "city" : "house"} onChange={e=>setCityScope(e.target.value==="city")}>
+      <option value="house">Один дом</option><option value="city">Весь город</option></select></label>
+    <label><input type="checkbox" checked={includeGround} onChange={e=>setIncludeGround(e.target.checked)}/> Проецировать также на землю</label>
+    <label>Загрузить изображение<input type="file" accept=".svg,.png,.jpg,.jpeg,.webp,image/svg+xml,image/png,image/jpeg,image/webp" onChange={e => {
       const file = e.target.files?.[0]; e.target.value = ""; if (file) upload(file);
     }} /></label>
     <form onSubmit={e => { e.preventDefault(); useText() }}><input aria-label="Надпись" placeholder="Введите надпись" value={text} onChange={e => setText(e.target.value)} />
       <button disabled={!text.trim()}>Разместить текст</button></form>
-    <p role="status">{!hasHouses ? "Добавьте здание инструментом «Дом», затем разместите графику." : pending && mode==="decal" && cityScope ? "Выберите ракурс города для общей проекции." : pending ? "Выберите " + (mode === "wrap" ? "стену" : "стену или крышу") + " для «" + pending.name + "»." :
-      "Перетащите SVG на здание или выберите файл."}</p>
-    {pending && mode==="decal" && cityScope && <button disabled={!hasHouses} onClick={()=>applyCity(pending)}>Спроецировать на весь город</button>}
+    <p role="status">{pending ? cityScope ? "Выберите ракурс и разместите наклейку на городе." :
+      "Нажмите на стену или крышу для размещения «"+pending.name+"»." : "Перетащите SVG, PNG, JPEG или WebP на сцену."}</p>
+    {pending && cityScope && <button disabled={!hasHouses && !includeGround} onClick={()=>applyCity(pending)}>Спроецировать на весь город</button>}
     {pending && <button onClick={() => choose(null)}>Отменить размещение</button>}
     {error && <p role="alert">{error}</p>}
     {!!graphics.length && <label>Размещённая графика<select value={selected?.id ?? ""} onChange={e => select(e.target.value)}>
       <option value="" disabled>Выберите объект</option>
-      {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {g.scope==="city" ? "Весь город" : modes[g.mode]}</option>)}</select></label>}
-    {selected && !pending && <fieldset><legend>{selected.scope==="city" ? "Наклейка на весь город" : modes[selected.mode]}</legend>
+      {graphics.map((g, i) => <option key={g.id} value={g.id}>{i + 1}. {g.art.name} · {stickerCity(g) ? "Весь город" : "Один дом"} · {modes[stickerMode(g)]}</option>)}</select></label>}
+    {selected && !pending && <fieldset><legend>{modes[stickerMode(selected)]}</legend>
       <p>Тяните центр для перемещения, угол для масштаба и верхнюю ручку для поворота.</p>
       {([["width", "Ширина", 1, Math.max(1000, selected.width), 1], ["rotation", "Поворот, °", -180, 180, 1],
       ["taper", "Перспективное сужение", -.85, .85, .01]] as const).map(([key, label, min, max, step]) =>
         <label className="flow-range" key={key}>{label}<output>{Number(selected[key].toFixed(2))}</output>
           <input type="range" min={min} max={max} step={step} value={selected[key]} onPointerDown={undoStart}
             onKeyDown={e => { if (!e.repeat) undoStart() }} onChange={e => edit({ [key]: Number(e.target.value) })} /></label>)}
-      {selected.mode==="decal" && !selected.scope && <button disabled={!hasHouses} onClick={()=>applyCity(selected.art,selected)}>Спроецировать на весь город</button>}
+      <button onClick={reproject}>Применить проекцию к выбранной наклейке</button>
       {(selected.mode === "anamorphic" || selected.scope==="city") && <button onClick={restore}>Вернуться к ракурсу проекции</button>}
       <button onClick={() => choose(selected.art)}>Разместить ещё</button><button onClick={remove}>Удалить графику</button>
     </fieldset>}
