@@ -56,7 +56,7 @@ const distance=(a:P,b:P)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
 const area=(p:P[])=>p.reduce((s,a,i)=>s+cross(p[0],a,p[(i+1)%p.length]),0)/2;
 const key=(p:World)=>p.map(v=>Math.round(v*1e7)).join(",");
 
-export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor:Surface,at?:{x:number;y:number},range=2048):Binding[] {
+export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor:Surface,at?:{x:number;y:number},range=2048, acrossCity=false):Binding[] {
   if (anchor.part==="ground" && ground && !houses.length)
     return [{face:ground.key,chart:ground.chart}];
   const triangles:Triangle[]=[];
@@ -152,7 +152,7 @@ export function drapeBindings(houses:Surface[][],ground:Surface|undefined,anchor
     for (let i=0;i<3;i++) {
       const next=tri.adjacent[i];
       if (!next || i===visit.entry) continue;
-      if (anchor.part==="ground" && tri.face!=="ground" && next.triangle.face==="ground") continue;
+      if (!acrossCity && anchor.part==="ground" && tri.face!=="ground" && next.triangle.face==="ground") continue;
       const a=face[i],b=face[(i+1)%3];
       if (cross(a,b,origin)<=1e-8) continue;
       let lo=0,hi=1;

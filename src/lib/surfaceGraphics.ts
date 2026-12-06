@@ -197,14 +197,36 @@ export function placeSticker(art:Artwork,mode:MappingMode,scope:"city"|"house",i
   scene:Surface[],view:Graphic["view"], hit?:{face:Surface;at:Point}):Graphic {
   const ground=includeGround ? scene.find(f=>f.part==="ground") : undefined;
   if (hit?.face.part==="ground" && !ground) hit=undefined;
-  const root=hit?.face ?? scene.find(f=>f.visible && f.part!=="ground" && Math.abs(area(f.screen))>1e-6) ?? ground;
+  const cityWrap=scope==="city" && mode==="wrap";
+  const roofs=cityWrap && !hit ? scene.filter(f=>f.part==="roof" && f.visible) : [];
+  const centers=roofs.map(f=>f.vertices.reduce((p,v)=>({x:p.x+v.world[0]/f.vertices.length,y:p.y+v.world[1]/f.vertices.length}),{x:0,y:0}));
+  const middle=centers.reduce((p,c)=>({x:p.x+c.x/centers.length,y:p.y+c.y/centers.length}),{x:0,y:0});
+  let centralRoof:Surface|undefined;
+  let nearest=Infinity;
+  centers.forEach((p,i)=>{
+    const distance=Math.hypot(p.x-middle.x,p.y-middle.y);
+    if(distance<nearest){nearest=distance;centralRoof=roofs[i];}
+  });
+  const root=hit?.face ?? centralRoof ?? scene.find(f=>f.visible && f.part!=="ground" && Math.abs(area(f.screen))>1e-6) ?? ground;
   if (!root) throw Error("Выберите видимую стену или крышу для наклейки.");
   let bindings:Binding[];
   if (mode==="anamorphic") {
     const allowed=new Set(scene.filter(f=>f.house===root.house || f===ground).map(f=>f.key));
     bindings=visibleBindings(scene.filter(f=>f.part!=="ground" || includeGround)).filter(b=>scope==="city" || allowed.has(b.face));
   } else {
-    bindings=drapeBindings(stickerHouses(scene,scope,root),ground,root,hit?.at);
+    const houses=stickerHouses(scene,scope,root);
+    // Allow long projects to cross the entire city during initial fitting.
+    const range=cityWrap ? houses.reduce((sum,faces)=>{
+      const vertices=faces.flatMap(f=>f.vertices);
+      const origin=root.vertices[0].world;
+      let distance=0,height=0;
+      for(const {world:[x,y,z]} of vertices){
+        distance=Math.max(distance,Math.hypot(x-origin[0],y-origin[1]));
+        height=Math.max(height,z);
+      }
+      return {span:Math.max(sum.span,distance),climbs:sum.climbs+2*height};
+    },{span:0,climbs:0}):undefined;
+    bindings=drapeBindings(houses,ground,root,hit?.at,range?Math.max(2048,32*(range.span+range.climbs)):undefined,cityWrap);
   }
   const byKey=new Map(scene.map(f=>[f.key,f]));
   const anchorKey=mode==="wrap" || scope==="house" ? root.key : bindings.find(b=>{
@@ -232,8 +254,22 @@ export function placeSticker(art:Artwork,mode:MappingMode,scope:"city"|"house",i
   const center=(scope==="house" || mode==="wrap") && hit
     ? coordinates(matrix(anchor.chart).multiply(matrix(hit.face.screen).inverse()),hit.at)
     : {x:(left+right)/2,y:(top+bottom)/2};
-  const width=scope==="city" && mode==="anamorphic" ? Math.max(right-left,(bottom-top)*art.aspect)
+  let width=scope==="city" && mode==="anamorphic" ? Math.max(right-left,(bottom-top)*art.aspect)
     : Math.min(right-left,(bottom-top)*art.aspect)*1.25;
+  if (cityWrap) {
+    // Fit a single sheet to the developed building surfaces. Street patches
+    // extend beyond the city and are deliberately excluded from this extent.
+    for (const binding of bindings) {
+      if (binding.face==="ground") continue;
+      for (const patch of binding.patches??[]) {
+        const transform=matrix(patch.chart);
+        for (const [x,y] of patch.polygon) {
+          const point=transform.transformPoint({x,y});
+          width=Math.max(width,2*Math.abs(point.x-center.x),2*art.aspect*Math.abs(point.y-center.y));
+        }
+      }
+    }
+  }
   const hinge=hit && mode==="wrap" ? matrix(root.screen).inverse().transformPoint(hit.at) : undefined;
   // The contact mesh follows editable houses. Persist its reference frames
   // and rebuild the tessellation from geometry on load or after an edit.
@@ -273,7 +309,7 @@ export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
     if (!nearby) return {...g,anchor:root.key,bindings:[{face:root.key,chart:saved.chart}]};
   }
   const at=g.hingeAt && root.key===g.anchor ? matrix(root.screen).transformPoint(g.hingeAt) : undefined;
-  const net=drapeBindings(stickerHouses(scene,scope,root,root.part==="ground"?g.groundHouse:root.house),ground,root,at,foldRange(g));
+  const net=drapeBindings(stickerHouses(scene,scope,root,root.part==="ground"?g.groundHouse:root.house),ground,root,at,foldRange(g),scope==="city");
   const current=net.find(b=>b.face===root.key);
   if (!current) return g;
   const from=matrix(current.chart),to=matrix(saved.chart);
@@ -282,7 +318,7 @@ export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
   const orient=(m:Matrix)=>coefficients(align.multiply(matrix(m)));
   const bindings=net.map(b=>({...b,chart:orient(b.chart),
     patches:b.patches?.map(p=>({...p,chart:orient(p.chart)}))}));
-  if (root.part==="ground") {
+  if (root.part==="ground" && scope!=="city") {
     // Keep all ink on the floor in one world-space frame. Only material
     // actually folded onto another face is removed from this rectangle.
     const toFloor=matrix(saved.chart).inverse();

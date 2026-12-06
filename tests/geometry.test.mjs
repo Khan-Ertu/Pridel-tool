@@ -102,6 +102,24 @@ test("the sheet pays the full wall height before its overhang reaches the ground
   assert.ok(!drapeBindings([faces],undefined,roof,at).some(b=>b.face==="ground"));
 });
 
+test("one city sheet crosses two roofs and returns to the street at its accumulated length", () => {
+  const ground=groundSurface([],{angle:0,tilt:1});
+  const blocks=[0,4].map(x=>surfaceMesh(String(x),rect(x,-1,2,2),2,[x+1,0],0,[1,2],0,1));
+  const sheet=drapeBindings(blocks,ground,ground,{x:(-3-.2)*24,y:(-3+.2)*12},1024,true);
+  for(const [name,x,climbed] of [["0/roof",1,2],["ground",3,4],["4/roof",5,6],["ground",7,8]]) {
+    const binding=sheet.find(b=>b.face===name);
+    const point=name==="ground"?[x,.2]:[-.1,.6]; // roof frame uses corners 0,1,2
+    const found=binding?.patches.some(({chart:[a,b,c,d,e,f],polygon})=>{
+      const [u,v]=point;
+      return polygon.every(([s,t],i)=>{
+        const [p,q]=polygon[(i+1)%polygon.length];
+        return (p-s)*(v-t)-(q-t)*(u-s)>=-1e-8;
+      }) && Math.abs(a*u+c*v+e-(x+climbed)*32)<1e-4 && Math.abs(b*u+d*v+f-.2*32)<1e-4;
+    });
+    assert.ok(found,"missing material at "+name+" x="+x);
+  }
+});
+
 test("world rotation preserves length and a wall covers only the part behind it", () => {
   for (const axis of ["x","y","z"]) {
     const vector=[2,3,5],rotated=rotateWorld(vector,{x:0,y:0,z:0,[axis]:90});
