@@ -4,7 +4,8 @@ import { createServer } from "vite";
 import polygonClipping from "polygon-clipping";
 
 // Load the same TypeScript geometry modules as the editor, without a DOM.
-const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false } });
+const vite = await createServer({ configFile: false, cacheDir: "node_modules/.vite-geometry-tests",
+  server: { middlewareMode: true, hmr: false } });
 after(() => vite.close());
 const { layoutBuildings } = await vite.ssrLoadModule("/src/lib/buildingContacts.ts");
 const { createSurfaceAtlas } = await vite.ssrLoadModule("/src/lib/surfaceAtlas.ts");

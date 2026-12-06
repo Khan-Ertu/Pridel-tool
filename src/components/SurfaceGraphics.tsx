@@ -151,7 +151,8 @@ export function GraphicGizmo({ graphic: g, face, start, override }: { graphic: G
   </g>;
 }
 
-export function GraphicPanel({ lay,showMesh,setShowMesh,mode, setMode, cityScope, setCityScope, includeGround, setIncludeGround, applyCity, reproject, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+export function GraphicPanel({ placementAngles,setPlacementAngles,lay,showMesh,setShowMesh,mode, setMode, cityScope, setCityScope, includeGround, setIncludeGround, applyCity, reproject, pending, choose, upload, error, graphics, selected, select, edit, remove, restore, undoStart, hasHouses }: {
+  placementAngles:Record<"x"|"y"|"z",number>; setPlacementAngles:(angles:Record<"x"|"y"|"z",number>)=>void;
   lay:()=>void;
   showMesh:boolean; setShowMesh:(on:boolean)=>void;
   includeGround:boolean; setIncludeGround:(on:boolean)=>void; reproject:()=>void; hasHouses: boolean;
@@ -174,16 +175,19 @@ export function GraphicPanel({ lay,showMesh,setShowMesh,mode, setMode, cityScope
     label.textContent = content; svg.append(label);
     choose({ name: content, aspect: width / 132, src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(svg)) });
   }
+  const angles=pending?placementAngles:selected?.pose;
   return <section className="flow-controls surface-panel"><h4>Графика на зданиях</h4>
-    {selected && !pending && <fieldset><legend>{selected.art.name}</legend>
+    {(pending || selected) && <fieldset><legend>{pending?.name??selected?.art.name}</legend>
       <h4>Вращение в пространстве</h4>
       <p>Поверните лист кольцами на сцене или задайте углы. Затем уложите его на поверхность.</p>
-      {(["x","y","z"] as const).map(axis=><label key={axis} className="flow-range">Ось {axis.toUpperCase()} <output>{Math.round(selected.pose?.[axis]??0)}°</output>
-        <input aria-label={"Поворот "+axis.toUpperCase()} type="range" min="-180" max="180" step="1" value={selected.pose?.[axis]??0}
+      {(["x","y","z"] as const).map(axis=><label key={axis} className="flow-range">Ось {axis.toUpperCase()} <output>{Math.round(angles?.[axis]??0)}°</output>
+        <input aria-label={"Поворот "+axis.toUpperCase()} type="range" min="-180" max="180" step="1" value={angles?.[axis]??0}
           onPointerDown={undoStart} onKeyDown={e=>{if(!e.repeat)undoStart()}}
-          onChange={e=>edit({pose:{...(selected.pose??initialPose(selected)),[axis]:Number(e.target.value)}})}/></label>)}
-      <button onClick={()=>{undoStart();if(selected.pose)lay();else edit({pose:initialPose(selected)})}}>
-        {selected.pose?"Уложить на поверхность":"Свободное вращение"}</button>
+          onChange={e=>{const value=Number(e.target.value);
+            if(pending)setPlacementAngles({...placementAngles,[axis]:value});
+            else if(selected)edit({pose:{...(selected.pose??initialPose(selected)),[axis]:value}});}}/></label>)}
+      {selected && !pending && <button onClick={()=>{undoStart();if(selected.pose)lay();else edit({pose:initialPose(selected)})}}>
+        {selected.pose?"Уложить на поверхность":"Свободное вращение"}</button>}
     </fieldset>}
     <label>Способ проекции наклейки<select value={mode} onChange={e => setMode(e.target.value as MappingMode)}>
       {Object.entries(modes).map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label>
@@ -198,7 +202,7 @@ export function GraphicPanel({ lay,showMesh,setShowMesh,mode, setMode, cityScope
     <form onSubmit={e => { e.preventDefault(); useText() }}><input aria-label="Надпись" placeholder="Введите надпись" value={text} onChange={e => setText(e.target.value)} />
       <button disabled={!text.trim()}>Разместить текст</button></form>
     <p role="status">{pending ? cityScope ? "Выберите ракурс и разместите наклейку на городе." :
-      "Нажмите на стену или крышу для размещения «"+pending.name+"»." : "Перетащите SVG, PNG, JPEG или WebP на сцену."}</p>
+      (includeGround?"Нажмите на землю, стену или крышу":"Нажмите на стену или крышу")+" для размещения «"+pending.name+"»." : "Перетащите SVG, PNG, JPEG или WebP на сцену."}</p>
     {pending && cityScope && <button disabled={!hasHouses && !includeGround} onClick={()=>applyCity(pending)}>Спроецировать на весь город</button>}
     {pending && <button onClick={() => choose(null)}>Отменить размещение</button>}
     {error && <p role="alert">{error}</p>}

@@ -280,8 +280,23 @@ export function resolveDecal(g:Graphic,scene:Surface[]):Graphic {
   const angle=(Math.atan2(to.b,to.a)-Math.atan2(from.b,from.a))*180/Math.PI;
   const align=new DOMMatrix().translate(to.e,to.f).rotate(angle).translate(-from.e,-from.f);
   const orient=(m:Matrix)=>coefficients(align.multiply(matrix(m)));
-  return {...g,anchor:root.key,bindings:net.map(b=>({...b,chart:orient(b.chart),
-    patches:b.patches?.map(p=>({...p,chart:orient(p.chart)}))}))};
+  const bindings=net.map(b=>({...b,chart:orient(b.chart),
+    patches:b.patches?.map(p=>({...p,chart:orient(p.chart)}))}));
+  if (root.part==="ground") {
+    // Keep all ink on the floor in one world-space frame. Only material
+    // actually folded onto another face is removed from this rectangle.
+    const toFloor=matrix(saved.chart).inverse();
+    const cuts=bindings.slice(0,g.reach).flatMap(b=>b.face===root.key?[]:
+      (b.patches??[]).map(p=>{
+        const transform=toFloor.multiply(matrix(p.chart));
+        return p.polygon.map(([x,y]):Pair=>{
+          const point=transform.transformPoint({x,y});return [point.x,point.y];
+        });
+      }));
+    return {...g,anchor:root.key,bindings:bindings.map(b=>b.face===root.key?
+      {face:root.key,chart:saved.chart,groundCuts:cuts}:b)};
+  }
+  return {...g,anchor:root.key,bindings};
 }
 
 export function foldRange(g:Graphic) {

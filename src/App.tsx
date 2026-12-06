@@ -247,6 +247,7 @@ export default function App() {
   const [penCursor,setPenCursor]=useState<Point|null>(null);
   const [penError,setPenError]=useState("");
   const [graphics,setGraphics] = useState<Graphic[]>([]);
+  const [placementAngles,setPlacementAngles]=useState({x:0,y:0,z:0});
   const [includeGround,setIncludeGround] = useState(true);
   const [cityScope,setCityScope] = useState(false);
   const [eraserTarget,setEraserTarget] = useState<"houses"|"icons">("houses");
@@ -366,7 +367,7 @@ export default function App() {
   const generation=districts.find(d=>!d.footprint && d.generation)?.generation;
   const sites=useMemo(()=>districts.filter(d=>!d.drawn && (!generation || !d.footprint || d.generation===generation)),[districts,generation]);
   const reserves=useMemo(()=>{
-    const saved=districts.filter(d=>!d.vacant && d.footprint && (d.drawn || (generation && d.generation!==generation)));
+    const saved=districts.filter(d=>!d.vacant && d.footprint && (d.drawn || d.locked || (generation && d.generation!==generation)));
     const pieces=saved.flatMap(d=>d.footprint!.map(p=>({...p,district:d})));
     return layoutBuildings(pieces,saved).buildings.flatMap(b=>streetEnvelope(b.polygon,roadWidth));
   },[districts,generation,roadWidth]);
@@ -440,7 +441,7 @@ export default function App() {
     return (g:Graphic)=>{
       let sheet=cache.get(g.bindings);
       const range=foldRange(g);
-      const groundState=g.anchor==="ground"?[g.x,g.y,g.rotation,g.width,g.taper].join(","):"";
+      const groundState=g.anchor==="ground"?[g.x,g.y,g.rotation,g.width,g.taper,g.reach].join(","):"";
       if (!sheet || sheet.range!==range || sheet.groundState!==groundState) {
         const {anchor,bindings}=resolveDecal(g,referenceScene(g.view));
         sheet={anchor,bindings,range,groundState}; cache.set(g.bindings,sheet);
@@ -463,16 +464,18 @@ export default function App() {
     Number(b.key===selectedGraphic.anchor)-Number(a.key===selectedGraphic.anchor) ||
     Number(a.part==="ground")-Number(b.part==="ground"))[0];
   function chooseArt(art:Artwork|null) {
-    setGraphicError(""); setPendingArt(art);
+    setGraphicError(""); setPendingArt(art); setPlacementAngles({x:0,y:0,z:0});
   }
   function selectSticker(g:Graphic) {
     setGraphicId(g.id); setMappingMode(stickerMode(g)); setCityScope(stickerCity(g)); setIncludeGround(!!g.ground);
   }
   function place(art:Artwork,face?:Surface,at?:Point,replace?:Graphic) {
     try {
-      if (!cityScope && (!face || face.part==="ground" || !at)) throw Error("Выберите стену или крышу здания.");
+      if (!cityScope && (!face || (face.part==="ground" && !includeGround) || !at)) throw Error("Выберите стену или крышу здания.");
       const projected=placeSticker(art,mappingMode,cityScope?"city":"house",includeGround,sceneSurfaces,{angle,tilt},
         face && at ? {face,at} : undefined);
+      if (!replace && pendingArt===art && Object.values(placementAngles).some(v=>v!==0))
+        projected.pose={...initialPose(projected),...placementAngles};
       if (replace) {
         projected.id=replace.id; projected.rotation=replace.rotation; projected.taper=replace.taper;
         projected.pins=replace.pins;
@@ -511,7 +514,7 @@ export default function App() {
       const art=await importArtwork(file);
       chooseArt(art);
       if (at && cityScope) place(art,face,at);
-      else if(face && face.part!=="ground" && at) place(art,face,at);
+      else if(face && (face.part!=="ground" || includeGround) && at) place(art,face,at);
     } catch { setGraphicError("Не удалось открыть изображение. Выберите SVG, PNG, JPEG или WebP."); }
   }
   function scenePoint(clientX:number,clientY:number) {
@@ -543,15 +546,14 @@ export default function App() {
     } else if(grip==="move") {
       patch={x:g.x+at.x-start.x,y:g.y+at.y-start.y};
       if (!g.pose && stickerMode(g)==="wrap") {
-        const client=inverse.inverse().transformPoint({x:patch.x,y:patch.y});
-        const point=scenePoint(client.x,client.y),face=surfaceAt(point);
+        const point=scenePoint(e.clientX,e.clientY),face=surfaceAt(point);
         if (face && (face.part!=="ground" || g.ground) &&
             (face.part==="ground" || stickerCity(g) || g.anchor==="ground" || face.house===g.anchor.split("/")[0])) {
           const hinge=new DOMMatrix(face.screen).inverse().transformPoint(point);
           const center=new DOMMatrix(face.chart).transformPoint(hinge);
           if(Number.isFinite(center.x) && Number.isFinite(center.y))
             patch={anchor:face.key,groundHouse:face.part==="ground"?(g.groundHouse??g.anchor.split("/")[0]):face.house,bindings:[{face:face.key,chart:face.chart}],view:{angle,tilt},
-              hingeAt:{x:hinge.x,y:hinge.y},x:center.x,y:center.y};
+              hingeAt:{x:hinge.x,y:hinge.y},x:center.x+g.x-start.x,y:center.y+g.y-start.y};
         }
       }
     }
@@ -723,9 +725,10 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
         return;
       }
       if(tool==="graphics") {
-        const face=sceneSurfaces.find(f=>f.key===(e.target as Element).closest("[data-surface]")?.getAttribute("data-surface"));
-        if (pendingArt && cityScope) place(pendingArt,face,face ? scenePoint(e.clientX,e.clientY) : undefined);
-        else if(pendingArt && face) place(pendingArt,face,scenePoint(e.clientX,e.clientY));
+        if (pendingArt) {
+          const point=scenePoint(e.clientX,e.clientY);
+          place(pendingArt,surfaceAt(point),point);
+        }
         return;
       }
       if (flowTool) {
@@ -919,7 +922,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
       [tilesArray[i], tilesArray[j]] = [tilesArray[j], tilesArray[i]];
     }
     const pinned=districts.filter(d=>d.locked);
-    const reserved=buildings.filter(b=>b.district.locked).map(b=>b.polygon);
+    const reserved=buildings.filter(b=>b.district.locked).flatMap(b=>streetEnvelope(b.polygon,roadWidth));
     const newDistricts: District[] = [...pinned];
     const targetCount = manualCount ? Number(houseCount) : Math.min(25, Math.floor(tilesArray.length / 3));
     const minDist = 1.2;
@@ -976,7 +979,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
             }
           }
         }
-        const reserved=buildings.filter(b=>b.district.locked).map(b=>b.polygon);
+        const reserved=buildings.filter(b=>b.district.locked).flatMap(b=>streetEnvelope(b.polygon,roadWidth));
         regenerateAroundPinned(newDistricts.filter(d=>!reserved.some(poly=>isPointInPolygon(d.x,d.y,poly))),
           districts.filter(d=>d.locked));
       };
@@ -1100,7 +1103,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
           <button aria-pressed={eraserTarget==="houses"} onClick={()=>setEraserTarget("houses")}>Дома</button>
           <button aria-pressed={eraserTarget==="icons"} onClick={()=>setEraserTarget("icons")}>Иконки потока</button>
         </div></section>}
-        {tool==="graphics" && <GraphicPanel lay={laySticker} showMesh={showStickerMesh} setShowMesh={setShowStickerMesh} cityScope={cityScope} setCityScope={setCityScope} includeGround={includeGround} setIncludeGround={setIncludeGround} reproject={reproject} applyCity={art=>place(art)} hasHouses={!!houseShapes.length} mode={mappingMode} setMode={setMappingMode} pending={pendingArt} choose={chooseArt}
+        {tool==="graphics" && <GraphicPanel placementAngles={placementAngles} setPlacementAngles={setPlacementAngles} lay={laySticker} showMesh={showStickerMesh} setShowMesh={setShowStickerMesh} cityScope={cityScope} setCityScope={setCityScope} includeGround={includeGround} setIncludeGround={setIncludeGround} reproject={reproject} applyCity={art=>place(art)} hasHouses={!!houseShapes.length} mode={mappingMode} setMode={setMappingMode} pending={pendingArt} choose={chooseArt}
           upload={uploadArt} error={graphicError} graphics={graphics} selected={selectedGraphic} undoStart={pushHistory}
           select={id=>{const g=graphics.find(v=>v.id===id); if(g) selectSticker(g); chooseArt(null)}} edit={patch=>setGraphics(prev=>prev.map(g=>g.id===graphicId?{...g,...patch}:g))}
           remove={()=>{pushHistory();setGraphics(prev=>prev.filter(g=>g.id!==graphicId));setGraphicId("")}}
@@ -1370,9 +1373,9 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
               />
             )}
 
-{voronoi && (
+{(voronoi || reserves.length>0) && (
   <g className="ui-no-export" clipPath="url(#floor-clip)" style={{ pointerEvents: "none" }}>
-                {sites.map((_, i) => {
+                {voronoi && sites.map((_, i) => {
                   const cell = voronoi.cellPolygon(i);
                   if (!cell) return null;
                   const str = cell.map((p: any) => { const pt = project(p[0], p[1], 0, angle, tilt); return `${pt.x},${pt.y}`; }).join(" ");
@@ -1449,7 +1452,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                 </g>
               );
             })}
-            <SpatialArtwork graphics={surfaceGraphics} scene={sceneSurfaces} angle={angle} tilt={tilt} showMesh={showStickerMesh}
+            <SpatialArtwork zoom={camera.zoom} graphics={surfaceGraphics} scene={sceneSurfaces} angle={angle} tilt={tilt} showMesh={showStickerMesh}
               selected={tool==="graphics" && !pendingArt?graphicId:undefined} start={tool==="graphics" && !pendingArt?startGrip:undefined}
               begin={pushHistory} edit={(id,angles)=>setGraphics(prev=>prev.map(g=>g.id===id && selectedGraphic?{...g,pose:{...(g.pose??initialPose(selectedGraphic)),...angles}}:g))}/>
             </g>
