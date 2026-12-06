@@ -14,6 +14,22 @@ const { rotateWorld, turnOnAxis } = await vite.ssrLoadModule("/src/lib/stickerPo
 const { surfaceMesh,groundSurface } = await vite.ssrLoadModule("/src/lib/surfaceGraphics.ts");
 const { simpleFootprint,freeFootprints,streetEnvelope } = await vite.ssrLoadModule("/src/lib/footprint.ts");
 const { drapeBindings } = await vite.ssrLoadModule("/src/lib/drapeSheet.ts");
+const { initialFlow, readFlow, scatter } = await vite.ssrLoadModule("/src/lib/iconFlow.ts");
+
+test("flow icon frequency changes the seeded mix and survives a project round trip", () => {
+  const flow = initialFlow();
+  flow.icons = flow.icons.slice(0,3);
+  const stroke = {id:"frequency", points:[{x:0,y:0},{x:6000,y:0}]};
+  const original = scatter(stroke,flow,[]);
+  flow.icons = flow.icons.map((icon,i)=>({...icon,frequency:[0,1,3][i]}));
+  const weighted = scatter(stroke,readFlow(JSON.parse(JSON.stringify(flow))),[]);
+  assert.deepEqual(weighted.map(a=>a.at),original.map(a=>a.at));
+  assert.ok(weighted.every(a=>a.icon.frequency>0));
+  const share = weighted.filter(a=>a.icon.frequency===3).length / weighted.length;
+  assert.ok(Math.abs(share-.75)<.04);
+  for (const icon of flow.icons) icon.frequency=0;
+  assert.deepEqual(scatter(stroke,flow,[]),[]);
+});
 
 const rect = (x, y, w, h) => [[x,y], [x+w,y], [x+w,y+h], [x,y+h]];
 const area = ring => Math.abs(ring.reduce((sum, p, i) => {

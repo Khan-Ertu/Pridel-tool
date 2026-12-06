@@ -3,7 +3,7 @@ import { makeRng } from "./rng";
 export type Point = { x: number; y: number };
 export type StrokePoint = Point & { z?: number; width?: number };
 export type Stroke = { id: string; space?: "screen" | "world"; frame?: {angle: number; tilt: number; altitude: number}; points: StrokePoint[] };
-export type Icon = { id: string; name: string; src: string; scale: number; orient: boolean; offset: number };
+export type Icon = { id: string; name: string; src: string; scale: number; orient: boolean; offset: number; frequency?: number };
 const motionDefaults = { altitude: 2, lift: 1.25, thickness: .8, rotation: 0, angleSpread: 30, randomAngle: false, randomSize: true, wave: .45, wavelength: 120 };
 export type Flow = typeof motionDefaults & { icons: Icon[]; strokes: Stroke[]; size: number; spread: number; density: number;
   palette?: string[]; typeColors?: Record<string,string> };
@@ -125,6 +125,9 @@ function streamGuides(points: Stroke["points"], strength: number) {
 export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[]) {
   const atoms: { id: string; at: Point; icon: Icon; size: number; angle: number; adjustment: number; z: number; slope: number }[] = [];
   if (!flow.icons.length || !flow.density) return atoms;
+  let totalWeight = 0;
+  const weights = flow.icons.map(icon => totalWeight += icon.frequency ?? 1);
+  if (!totalWeight) return atoms;
   const rng = makeRng(stroke.id);
   const heights = makeRng(stroke.id + "-height");
   const angles = makeRng(stroke.id + "-angles");
@@ -150,7 +153,14 @@ export function scatter(stroke: Stroke, flow: Flow, obstacles: Obstacle[]) {
     const attempts = Math.max(1, Math.ceil(envelope / samplingSize * (2 + flow.wave * (5*pulse - 1.7))));
     for (let k = 0; k < attempts; k++) {
       const index = candidate++;
-      const icon = rng.pick(flow.icons);
+      const ticket = rng.next() * totalWeight;
+      let low = 0, high = weights.length - 1;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (ticket < weights[mid]) high = mid;
+        else low = mid + 1;
+      }
+      const icon = flow.icons[low];
       const size = flow.size * icon.scale * (1 + rng.between(-.75, .75) * spread);
       const band = rng.next() < .7 ? 1 - .72 * flow.wave : 1;
       const lateral = core + (rng.between(-1, 1) + rng.between(-.35, .35)) * envelope * band / 2;
@@ -196,7 +206,8 @@ export function readFlow(value: unknown): Flow {
       !range(f.size, 4, 64) || !range(f.density, 0, 200) || !range(f.spread, 0, 1) ||
       !f.icons.every(i => typeof i?.id === "string" && /^[\w-]+$/.test(i.id) && typeof i.name === "string" &&
         typeof i.src === "string" && i.src.startsWith("data:image/svg+xml;charset=utf-8,") &&
-        range(i.scale, .2, 4) && typeof i.orient === "boolean" && Number.isFinite(i.offset)) ||
+        range(i.scale, .2, 4) && (i.frequency === undefined || range(i.frequency, 0, 5)) &&
+        typeof i.orient === "boolean" && Number.isFinite(i.offset)) ||
       !f.strokes.every(s => typeof s?.id === "string" && Array.isArray(s.points) &&
         (s.space === undefined || s.space === "screen" || (s.space === "world" &&
           !!s.frame && Number.isFinite(s.frame.angle) && range(s.frame.tilt,.5,5) && Number.isFinite(s.frame.altitude) &&

@@ -71,6 +71,12 @@ export function FlowControls({ flow, setFlow, pointsMode, active, finish, librar
     </fieldset>}
     {selected && <fieldset><legend>{selected.name}</legend>
       {typeEditor?.(selected)}
+      {!libraryOnly && <label className="flow-range">Частота появления
+        <output>{(selected.frequency ?? 1).toLocaleString("ru-RU")}×</output>
+        <input aria-label="Частота появления" type="range" min="0" max="5" step=".1" value={selected.frequency ?? 1}
+          onChange={e=>updateType({frequency:Number(e.target.value)})}/>
+        <small>0× скрывает тип. При 2× он выпадает вдвое чаще типа с 1×.</small>
+      </label>}
       <label>Размер этого типа · {selected.scale.toFixed(1)}×
         <input type="range" min=".2" max="4" step=".1" value={selected.scale} onChange={e => updateType({ scale: +e.target.value })} /></label>
       {!libraryOnly && <label><input type="checkbox" checked={selected.orient} onChange={e => updateType({ orient: e.target.checked })} /> По ходу потока</label>}
