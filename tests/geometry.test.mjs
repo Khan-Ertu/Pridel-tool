@@ -168,6 +168,12 @@ test("reserved streets follow concave pen lots and change width", () => {
   const lot=[[0,0],[6,0],[6,2],[2,2],[2,6],[0,6]];
   for(const width of [.2,1,3]) {
     const envelope=streetEnvelope(lot,width);
+    assert.equal(envelope[0].length,lot.length);
+    assert.ok(envelope[0].some(([x,y])=>x===-width && y===-width));
+    const corner=freeFootprints(rect(-5,-5,5,5),envelope);
+    assert.equal(corner.length,1);
+    assert.equal(corner[0].length,6);
+    assert.ok(corner[0].some(([x,y])=>x===-width && y===-width));
     const plots=freeFootprints(rect(-6,-6,20,20),envelope);
     const strip=rect(2,2,.99*width,4);
     for(const plot of plots) assert.deepEqual(polygonClipping.intersection([plot],[strip]),[]);

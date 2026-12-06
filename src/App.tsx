@@ -1382,7 +1382,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                   return (
                     <g key={`road-${i}`}>
                       <polygon points={str} fill="#dcedc8" fillOpacity={0.3} />
-                      <polygon points={str} fill="none" stroke="#95a5a6" strokeWidth={roadWidth * 24} strokeLinejoin="round" strokeLinecap="round" />
+                      <polygon points={str} fill="none" stroke="#95a5a6" strokeWidth={roadWidth * 24} strokeLinejoin="miter" strokeMiterlimit={10} />
                     </g>
                   );
                 })}
@@ -1446,7 +1446,7 @@ const getGridCoords = (e: React.PointerEvent | React.MouseEvent, z = 0) => {
                     <SurfacePrint face={face} graphics={surfaceGraphics} frameId={tool==="graphics" && !showStickerMesh && !pendingArt ? graphicId : undefined} meshId={tool==="graphics" && showStickerMesh && !pendingArt ? graphicId : undefined} start={tool==="graphics" && !pendingArt ? startGrip : undefined}/>
                   </g>)}
                   <path data-part="outline" d={path} fill="none" stroke={showOutline ? "#1A1A1A" : "none"}
-                    strokeWidth={1.5} strokeLinejoin="round" pointerEvents="none" />
+                    strokeWidth={1.5} strokeLinejoin="miter" strokeMiterlimit={10} pointerEvents="none" />
                   {tool === "select" && selectedId === district.id &&
                     <path className="ui-no-export" d={path} fill="none" stroke="#D59600" strokeWidth={3} pointerEvents="none" />}
                 </g>
